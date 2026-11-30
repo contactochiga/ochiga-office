@@ -16,6 +16,7 @@ const commands = [
   "npm run office:whatsapp-autonomy:test",
   "npm run office:whatsapp-ai-context:test",
   "npm run office:channel-autonomy:test",
+  "npm run office:email-communications:test",
   "npm run office:communication-outbox:test",
   "npm run office:whatsapp-inbound-visibility:test",
   "npm run office:whatsapp-media-contract:test",

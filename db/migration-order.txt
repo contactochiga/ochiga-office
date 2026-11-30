@@ -45,5 +45,6 @@ lead-agents-schema.sql
 20261119_content_social_management.sql
 20261125_social_autonomy_setting_fence.sql
 20261126_whatsapp_autonomous_dispatch_fence.sql
+20261127_email_conversations.sql
 security/office-security-baseline.sql
 security/office-security-verify.sql

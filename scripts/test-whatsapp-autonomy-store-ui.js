@@ -97,7 +97,7 @@ const { evaluateAutonomousWhatsAppPolicy, readWhatsAppAutonomySetting, WHATSAPP_
   const ui = fs.readFileSync(path.join(__dirname, "..", "public", "office", "office.js"), "utf8");
   assert.match(ui, /\/api\/lead-agents\/admin\/settings\/channel-autonomy/, "the unified control reads persisted server state");
   assert.match(ui, /method: "PUT", body: \{ channel, enabled \}/);
-  assert.match(ui, /for \(const channel of \["whatsapp", "facebook", "instagram"\]\)/, "three channel cards are rendered independently");
+  assert.match(ui, /for \(const channel of \["whatsapp", "facebook", "instagram", "email"\]\)/, "four channel cards are rendered independently");
   assert.match(ui, /Account connection/); assert.match(ui, /Manual staff handling/); assert.match(ui, /Inbound/);
   assert.match(ui, /hasPermission\("integrations\.manage"\)/, "only administrators get the control");
   assert.match(ui, /channels = \(await apiGetChannelAutonomy\(\)\)\.channels/, "successful saves are re-read from the backend");

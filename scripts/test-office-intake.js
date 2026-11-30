@@ -6,6 +6,7 @@ const {
   leadInputFromIntake,
   normalizeOfficeIntakeEnvelope,
 } = require("../src/lead-agents/office-intake");
+const { normalizeNigerianPhoneToE164 } = require("../src/lead-agents/email-communications");
 
 async function main() {
   const { store } = await createTempStore();
@@ -29,6 +30,33 @@ async function main() {
   const lead = await store.createLead(leadInputFromIntake(envelope));
   assert.equal(lead.owner, "sales_agent");
   assert.match(lead.notes, /idem-website-1/);
+  assert.equal(lead.phone, "+2348012345678", "the submitted phone is preserved verbatim");
+  assert.equal(lead.whatsapp_phone, "+2348012345678", "a Nigerian E.164 WhatsApp candidate is recognized independently");
+  assert.equal(lead.whatsapp_phone_status, "unverified", "phone presence is not proof of WhatsApp registration");
+  assert.equal(lead.contactability_status, "unknown", "generic marketing consent without explicit email preference grants no channel permission");
+  assert.deepEqual(lead.contactability_channels, []);
+  assert.equal(normalizeNigerianPhoneToE164("08012345678"), "+2348012345678");
+  assert.equal(normalizeNigerianPhoneToE164("8012345678"), "+2348012345678");
+  assert.equal(normalizeNigerianPhoneToE164("+234 801 234 5678"), "+2348012345678");
+  assert.equal(normalizeNigerianPhoneToE164("12345"), null);
+  const emailPreferred = normalizeOfficeIntakeEnvelope({ ...envelope, idempotency_key: "email-preferred", contact: { ...envelope.contact, preferred_channel: "email" }, consent: { marketing_followup: true } });
+  assert.deepEqual(leadInputFromIntake(emailPreferred).contactability_channels, ["email"]);
+  const waPreferred = normalizeOfficeIntakeEnvelope({ ...envelope, idempotency_key: "wa-preferred", contact: { ...envelope.contact, preferred_channel: "whatsapp" }, consent: { marketing_followup: true } });
+  assert.deepEqual(leadInputFromIntake(waPreferred).contactability_channels, ["whatsapp"]);
+  const explicitBoth = normalizeOfficeIntakeEnvelope({ ...envelope, idempotency_key: "both-contact-methods", consent: { email_contact: true, whatsapp_contact: true } });
+  assert.deepEqual(leadInputFromIntake(explicitBoth).contactability_channels, ["email", "whatsapp"]);
+  const phoneOnly = normalizeOfficeIntakeEnvelope({ ...envelope, idempotency_key: "phone-only", contact: { name: "Phone Lead", phone: "08012345678" }, consent: {} });
+  assert.equal(leadInputFromIntake(phoneOnly).whatsapp_phone_status, "unverified");
+  assert.equal(leadInputFromIntake(phoneOnly).contactability_status, "unknown");
+  const rokibatSynthetic = normalizeOfficeIntakeEnvelope({ request_id: "synthetic-rokibat", idempotency_key: "synthetic-rokibat", source_site: "ochiga.com.ng", source_form: "website_enquiry",
+    contact: { name: "Rokibat Oyeranmi", email: "rokibat.synthetic@example.test", phone: "08012345678" }, payload: { message: "Synthetic regression enquiry" } });
+  const rokibatLead = leadInputFromIntake(rokibatSynthetic);
+  assert.equal(rokibatLead.source, "ochiga.com.ng:website_enquiry");
+  assert.equal(rokibatLead.phone, "08012345678");
+  assert.equal(rokibatLead.whatsapp_phone, "+2348012345678");
+  assert.equal(rokibatLead.whatsapp_phone_status, "unverified");
+  assert.equal(rokibatLead.contactability_status, "unknown");
+  assert.deepEqual(rokibatLead.contactability_channels, []);
 
   const duplicate = await findExistingIntakeLead(store, "idem-website-1");
   assert.equal(duplicate.id, lead.id);

@@ -37,7 +37,7 @@ const SNAPSHOT = `select md5(string_agg(x, '|' order by x)) from (
   union all select 'a:'||attrelid::regclass||'.'||attname||':'||attacl::text from pg_attribute where attacl is not null and attrelid in (select oid from pg_class where relnamespace = 'public'::regnamespace)
   union all select 'p:'||oid::regprocedure||':'||coalesce(proacl::text,'') from pg_proc where pronamespace = 'public'::regnamespace
   union all select 'd:'||defaclrole::regrole||':'||defaclnamespace||':'||defaclobjtype||':'||defaclacl::text from pg_default_acl) s`;
-const PROBE_TABLES = ["leads", "conversations", "lead_channel_states", "admin_users", "audit_events", "whatsapp_manual_sends", "office_meta_social_pending_receipts", "office_social_posts", "office_social_comments", "office_social_comment_events", "office_social_publish_attempts", "office_social_comment_replies", "office_social_post_analytics", "catalogue_products", "office_intake_receipts"];
+const PROBE_TABLES = ["leads", "conversations", "lead_channel_states", "admin_users", "audit_events", "whatsapp_manual_sends", "office_email_send_attempts", "office_email_ownership_requests", "office_email_inbound_claims", "office_meta_social_pending_receipts", "office_social_posts", "office_social_comments", "office_social_comment_events", "office_social_publish_attempts", "office_social_comment_replies", "office_social_post_analytics", "catalogue_products", "office_intake_receipts"];
 
 async function manifestChecks() {
   const order = migrationOrder();
@@ -143,6 +143,8 @@ async function databaseChecks() {
     one("select count(*) from pg_class c where c.relnamespace='public'::regnamespace and c.relkind in ('r','p') and not has_table_privilege('service_role', c.oid, 'SELECT')") === "0" &&
     one("select bool_and(not has_table_privilege('service_role', c.oid, 'TRUNCATE')) from pg_class c where c.relnamespace='public'::regnamespace and c.relname like 'catalogue_%' and c.relkind='r'") === "t" &&
     one("select bool_and(has_table_privilege('service_role', c.oid, 'SELECT,INSERT,UPDATE,DELETE')) from pg_class c where c.relname in ('leads','conversations','lead_channel_states','admin_users','whatsapp_manual_sends')") === "t");
+  check("SB09-email", "email ledgers use the minimum service-role operations required",
+    one("select has_table_privilege('service_role','public.office_email_send_attempts','SELECT,INSERT,UPDATE') and not has_table_privilege('service_role','public.office_email_send_attempts','DELETE,TRUNCATE') and has_table_privilege('service_role','public.office_email_inbound_claims','SELECT,INSERT,UPDATE') and not has_table_privilege('service_role','public.office_email_inbound_claims','DELETE,TRUNCATE') and has_table_privilege('service_role','public.office_email_ownership_requests','SELECT,INSERT') and not has_table_privilege('service_role','public.office_email_ownership_requests','UPDATE,DELETE,TRUNCATE')") === "t");
 
   // ---- later objects (as a future migration would create them) ----
   const later = psql(`create table public.sb_later (id bigint generated always as identity primary key, note text);
@@ -212,8 +214,10 @@ async function databaseChecks() {
   reads.push({ id: "anon:rpc", method: "POST", path: "/rpc/office_record_meta_social_receipt", body: { p_channel: "facebook", p_binding: "1:2", p_mid: "m", p_state: "read" } });
   reads.push({ id: "authenticated:rpc", method: "POST", path: "/rpc/office_record_meta_social_receipt", jwt: jwt("authenticated"), body: { p_channel: "facebook", p_binding: "1:2", p_mid: "m", p_state: "read" } });
   const denied = probe(reads);
+  const restLogResult = denied.some((row) => row.code === "PGRST002") ? sh("docker", ["logs", REST]) : null;
+  const postgrestLogs = restLogResult ? `${restLogResult.stdout || ""}${restLogResult.stderr || ""}`.slice(-4000) : "";
   check("SB18", `PostgREST refuses anon and authenticated reads of ${PROBE_TABLES.length} tables and Track B RPCs (42501, no rows)`,
-    denied.length === reads.length && denied.every((x) => x.status >= 400 && x.code === "42501" && x.rows === null), denied.filter((x) => !(x.status >= 400 && x.code === "42501")));
+    denied.length === reads.length && denied.every((x) => x.status >= 400 && x.code === "42501" && x.rows === null), { failures: denied.filter((x) => !(x.status >= 400 && x.code === "42501")), postgrestLogs });
   const svc = jwt("service_role");
   const ok = probe([
     { id: "read", path: "/leads?select=id,name&limit=5", jwt: svc },

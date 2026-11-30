@@ -1,6 +1,7 @@
 const crypto = require("crypto");
 const { normalizeEmail, normalizePhone, normalizeText } = require("./normalize-lead");
 const { createCorporateRecord, listCorporateRecords, upsertContactIdentity } = require("./office-operating-system");
+const { normalizeNigerianPhoneToE164 } = require("./email-communications");
 
 const BUSINESS_UNITS = new Set([
   "development",
@@ -128,21 +129,12 @@ function normalizeOfficeIntakeEnvelope(input = {}) {
 // evidence; anything else stays "unknown" and channels stay empty --
 // never inferred as allowed from the mere presence of a phone/email.
 function deriveContactability(envelope) {
-  const hasMarketingConsent = Boolean(envelope.consent && envelope.consent.marketing_followup === true);
-  if (!hasMarketingConsent) {
-    return { contactability_status: "unknown", contactability_channels: [], consent_source: "", consent_recorded_at: "" };
-  }
+  const preferred = envelope.contact.preferred_channel.toLowerCase();
+  const genericFormConsent = envelope.consent?.marketing_followup === true;
   const channels = [];
-  if (envelope.contact.email) channels.push("email");
-  // The form collects one phone field; whatsapp_phone is not populated
-  // at website-intake time (see backend-events.js) but Slice 1's own
-  // preferredSupportedChannel() already treats `phone` as a valid
-  // WhatsApp-reachable fallback -- this reuses that same assumption
-  // rather than introducing a stricter or looser one here.
-  if (envelope.contact.phone) {
-    channels.push("phone");
-    channels.push("whatsapp");
-  }
+  if (envelope.contact.email && (envelope.consent?.email_contact === true || (genericFormConsent && preferred === "email"))) channels.push("email");
+  if (envelope.contact.phone && (envelope.consent?.whatsapp_contact === true || (genericFormConsent && preferred === "whatsapp"))) channels.push("whatsapp");
+  if (!channels.length) return { contactability_status: "unknown", contactability_channels: [], consent_source: "", consent_recorded_at: "" };
   return {
     contactability_status: "allowed",
     contactability_channels: channels,
@@ -164,6 +156,8 @@ function leadInputFromIntake(envelope) {
     role: envelope.contact.role,
     email: envelope.contact.email,
     phone: envelope.contact.phone,
+    whatsapp_phone: normalizeNigerianPhoneToE164(envelope.contact.phone) || undefined,
+    whatsapp_phone_status: normalizeNigerianPhoneToE164(envelope.contact.phone) ? "unverified" : undefined,
     primary_channel: envelope.contact.preferred_channel || envelope.source_channel,
     source: `${envelope.source_site}:${envelope.source_form || envelope.source_channel}`,
     source_channel: envelope.source_channel,
@@ -245,7 +239,10 @@ async function findOrUpsertLead(store, envelope) {
     company: envelope.organization.name,
     role: envelope.contact.role,
     email,
-    phone,
+    primary_channel: envelope.contact.preferred_channel || undefined,
+    phone: !existing.phone ? phone : undefined,
+    whatsapp_phone: !existing.whatsapp_phone ? normalizeNigerianPhoneToE164(phone) || undefined : undefined,
+    whatsapp_phone_status: !existing.whatsapp_phone ? (normalizeNigerianPhoneToE164(phone) ? "unverified" : undefined) : undefined,
     location: envelope.organization.location,
     business_unit: envelope.business_unit,
     inquiry_type: envelope.inquiry_type,
@@ -261,7 +258,9 @@ async function findOrUpsertLead(store, envelope) {
   // real "unknown" string is not falsy) -- the guard has to be here.
   const contactability = deriveContactability(envelope);
   if (contactability.contactability_status === "allowed") {
-    Object.assign(patch, contactability);
+    Object.assign(patch, contactability, {
+      contactability_channels: [...new Set([...(existing.contactability_status === "allowed" ? existing.contactability_channels || [] : []), ...contactability.contactability_channels])],
+    });
   }
   const lead = (await store.updateLead(existing.id, patch)) || existing;
   return { lead, created: false };

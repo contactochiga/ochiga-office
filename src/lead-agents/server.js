@@ -164,6 +164,10 @@ const {
   sendOfficeEmail,
   staffInviteEmail,
 } = require("./email");
+const { emailCommunicationsConfigured } = require("./email-communications");
+const { handleResendWebhook } = require("./email-inbound");
+const { continueEmailConversation } = require("./email-autonomy");
+const { deliverEmailReply } = require("./email-replies");
 const { provisionBackendFacility, resendBackendFacilityOwnerInvite, revokeBackendFacilityOwnerInvite, deleteBackendFacilityEstate } = require("./backend-facility-provisioning-gateway");
 const { credentialPayloadForUser, qrSvg } = require("./qr");
 const {
@@ -1842,6 +1846,7 @@ async function processWhatsAppMessageEvent({ event, store, adapter, config, requ
   log("info", "whatsapp_webhook.thread_resolved", { request_id: requestId, lead_id: lead.id });
   await store.updateLead(lead.id, {
     whatsapp_phone: event.from,
+    whatsapp_phone_status: "confirmed",
     primary_channel: "whatsapp",
     channel_last_seen_at: new Date().toISOString(),
   });
@@ -2643,6 +2648,7 @@ function buildServer({ config, store, rateLimiter, publicRateLimiter, officeRate
         pathname === "/api/lead-agents/admin/session/invite/accept" ||
         pathname === "/api/lead-agents/admin/session/reset/confirm";
       const isPublicWhatsappPath = pathname === "/webhooks/whatsapp";
+      const isPublicResendWebhookPath = pathname === "/webhooks/resend";
       if (pathname === "/webhooks/meta-social") {
         await handleMetaSocialWebhook({
           req, res, config, store, log,
@@ -2699,6 +2705,7 @@ function buildServer({ config, store, rateLimiter, publicRateLimiter, officeRate
         !isPublicOfficeShellPath &&
         !isPublicAdminSessionPath &&
         !isPublicWhatsappPath &&
+        !isPublicResendWebhookPath &&
         !isPublicDocumentSharePath &&
         !isSignedSocialMediaPath &&
         !isBackendBridgePath
@@ -2730,6 +2737,15 @@ function buildServer({ config, store, rateLimiter, publicRateLimiter, officeRate
         if (!file || !filename.startsWith("content_social_media_")) { json(res, 404, { error: "not_found" }); return; }
         res.writeHead(200, { "content-type": file.mime_type || "application/octet-stream", "content-length": String(file.buffer.length), "cache-control": "private, no-store", "x-content-type-options": "nosniff" });
         res.end(file.buffer);
+        return;
+      }
+
+      if (isPublicResendWebhookPath) {
+        await handleResendWebhook({ req, res, config, store, ctx, log,
+          audit: (leadId, action, status, metadata) => appendAuditRecord({ store, authContext: null, action, resourceType: "lead", resourceId: leadId || "unmatched", metadata, req, status }),
+          continueAI: ({ lead, message }) => continueEmailConversation({ config, store, lead, inbound: message,
+            audit: (leadId, action, status, metadata) => appendAuditRecord({ store, authContext: null, action, resourceType: "lead", resourceId: leadId, metadata, req, status }) }),
+        });
         return;
       }
 
@@ -7156,7 +7172,7 @@ function buildServer({ config, store, rateLimiter, publicRateLimiter, officeRate
           authorizePermission(authContext, "view_integrations");
           const channels = {};
           for (const channel of Object.keys(AUTONOMY_CHANNELS)) {
-            const configAllowed = channel === "whatsapp" || socialAiEnabled(config, channel);
+            const configAllowed = channel === "whatsapp" ? whatsappAdapter.isConfigured() : channel === "email" ? emailCommunicationsConfigured(config) : socialAiEnabled(config, channel);
             const policy = await evaluateChannelAutonomy(store, channel, { configured: configAllowed });
             const setting = policy.setting;
             channels[channel] = {
@@ -7164,12 +7180,12 @@ function buildServer({ config, store, rateLimiter, publicRateLimiter, officeRate
               enabled: Boolean(setting.known && setting.enabled), effective: policy.allowed,
               state: policy.state, source: setting.source, reason: policy.reason,
               updated_by: setting.updated_by || null, updated_at: setting.updated_at || null,
-              connection: channel === "whatsapp"
-                ? { status: whatsappAdapter.isConfigured() ? "configured" : "not_configured" }
+              connection: channel === "whatsapp" ? { status: whatsappAdapter.isConfigured() ? "configured" : "not_configured" }
+                : channel === "email" ? { status: config.officeEmailProvider === "resend" && config.resendApiKey ? "configured_unverified" : "not_configured" }
                 : { status: configuredAsset(config, channel) && config.facebookPageAccessToken ? "configured_unverified" : "not_configured" },
-              inbound_enabled: channel === "whatsapp" ? whatsappAdapter.isConfigured() : dmChannelEnabled(config, channel),
-              autonomous_channel_gate: channel === "whatsapp" ? "persisted_setting" : configAllowed ? "allowlisted_and_configured" : "disabled_or_unavailable",
-              manual_staff_handling: channel === "whatsapp" ? whatsappAdapter.isConfigured() : Boolean(socialOutboundChannelEnabled(config, channel)),
+              inbound_enabled: channel === "whatsapp" ? whatsappAdapter.isConfigured() : channel === "email" ? emailCommunicationsConfigured(config) : dmChannelEnabled(config, channel),
+              autonomous_channel_gate: channel === "whatsapp" ? "persisted_setting" : channel === "email" ? configAllowed ? "email_crm_configured" : "disabled_or_unavailable" : configAllowed ? "allowlisted_and_configured" : "disabled_or_unavailable",
+              manual_staff_handling: channel === "whatsapp" ? whatsappAdapter.isConfigured() : channel === "email" ? emailCommunicationsConfigured(config) : Boolean(socialOutboundChannelEnabled(config, channel)),
             };
           }
           json(res, 200, { channels }, { "x-request-id": ctx.requestId });
@@ -7186,6 +7202,10 @@ function buildServer({ config, store, rateLimiter, publicRateLimiter, officeRate
           }
           if (body.enabled && ["facebook", "instagram"].includes(channel) && !socialAiEnabled(config, channel)) {
             json(res, 409, { error: "channel_not_configured", detail: "Inbound, outbound and the social AI channel allowlist must be explicitly enabled first. The setting was not changed." }, { "x-request-id": ctx.requestId });
+            return;
+          }
+          if (body.enabled && channel === "email" && !emailCommunicationsConfigured(config)) {
+            json(res, 409, { error: "email_channel_not_configured", detail: "Resend send and signed inbound configuration are required before email autonomy can be enabled. The setting was not changed." }, { "x-request-id": ctx.requestId });
             return;
           }
           const settingKey = AUTONOMY_CHANNELS[channel].key;
@@ -7208,16 +7228,16 @@ function buildServer({ config, store, rateLimiter, publicRateLimiter, officeRate
           } catch {
             const actual = await readChannelAutonomySetting(store, channel);
             const channelState = actual.known ? { channel, label: AUTONOMY_CHANNELS[channel].label, enabled: actual.enabled,
-              effective: Boolean(actual.enabled && (channel === "whatsapp" || socialAiEnabled(config, channel))),
-              state: actual.enabled ? (channel === "whatsapp" || socialAiEnabled(config, channel) ? "on" : "configured_but_unavailable") : "off",
-              source: actual.source, reason: actual.enabled && channel !== "whatsapp" && !socialAiEnabled(config, channel) ? "channel_not_configured" : null,
+              effective: Boolean(actual.enabled && (channel === "whatsapp" ? whatsappAdapter.isConfigured() : channel === "email" ? emailCommunicationsConfigured(config) : socialAiEnabled(config, channel))),
+              state: actual.enabled ? ((channel === "whatsapp" ? whatsappAdapter.isConfigured() : channel === "email" ? emailCommunicationsConfigured(config) : socialAiEnabled(config, channel)) ? "on" : "configured_but_unavailable") : "off",
+              source: actual.source, reason: actual.enabled && !(channel === "whatsapp" ? whatsappAdapter.isConfigured() : channel === "email" ? emailCommunicationsConfigured(config) : socialAiEnabled(config, channel)) ? "channel_not_configured" : null,
               updated_by: actual.updated_by || null, updated_at: actual.updated_at || null } : null;
             json(res, 503, { error: "setting_saved_audit_failed", setting_saved: true, audit_recorded: false,
               channel: channelState, state_verified: Boolean(actual.known),
               detail: "The setting was saved, but its audit record failed. The persisted value is returned when readable; do not retry blindly." }, { "x-request-id": ctx.requestId });
             return;
           }
-          const policy = await evaluateChannelAutonomy(store, channel, { configured: channel === "whatsapp" || socialAiEnabled(config, channel) });
+          const policy = await evaluateChannelAutonomy(store, channel, { configured: channel === "whatsapp" ? whatsappAdapter.isConfigured() : channel === "email" ? emailCommunicationsConfigured(config) : socialAiEnabled(config, channel) });
           const setting = policy.setting;
           if (!setting.known || Boolean(setting.enabled) !== body.enabled) {
             json(res, 503, { error: "setting_readback_mismatch", setting_saved: "unknown", audit_recorded: true,
@@ -7333,20 +7353,23 @@ function buildServer({ config, store, rateLimiter, publicRateLimiter, officeRate
           return;
         }
         // Local repair only: expire stale claims and project accepted sends missing from history.
-        const inboxChannel = relationshipWorkspace.inboxChannel(lead);
-        const social = inboxChannel !== "whatsapp";
-        await reconcileManualSends(store, leadId, { log, channel: inboxChannel }).catch(() => null);
+        const defaultChannel = relationshipWorkspace.inboxChannel(lead);
+        const requestedChannel = String(params.get("channel") || "").toLowerCase();
+        const inboxChannel = ["whatsapp", "email", "facebook", "instagram"].includes(requestedChannel) ? requestedChannel : defaultChannel;
+        const emailChannel = inboxChannel === "email";
+        const social = ["facebook", "instagram"].includes(inboxChannel);
+        if (!emailChannel) await reconcileManualSends(store, leadId, { log, channel: inboxChannel }).catch(() => null);
         const [conversations, timeline, activities, documents, channelState, setting, manualSends, inboundMessageEvents, unresolved, socialAutonomy] = await Promise.all([
           store.listConversationsForLead(leadId, 500),
           store.listTimelineForLead(leadId, 500),
           listCorporateRecords(store, "activities"),
           hasPermission(authContext, "documents.generate") ? store.listOfficeDocuments().catch(() => []) : Promise.resolve([]),
           store.getLeadChannelState(leadId, inboxChannel).catch(() => undefined),
-          readWhatsAppAutonomySetting(store),
-          social ? store.listSocialManualSends(leadId, inboxChannel).catch(() => []) : store.listManualSendsForLead(leadId, 200).catch(() => []),
+          emailChannel ? readChannelAutonomySetting(store, "email") : readWhatsAppAutonomySetting(store),
+          emailChannel ? store.listEmailSends(leadId).catch(() => []) : social ? store.listSocialManualSends(leadId, inboxChannel).catch(() => []) : store.listManualSendsForLead(leadId, 200).catch(() => []),
           store.listInboundMessageEvents({ leadId, limit: 500 }).catch(() => []),
-          social ? store.listSocialManualSends(leadId, inboxChannel, { unresolved: true }).catch(() => null) : null,
-          social ? evaluateChannelAutonomy(store, inboxChannel, { configured: socialAiEnabled(config, inboxChannel) }) : Promise.resolve(null),
+          emailChannel ? store.listEmailSends(leadId).then((rows) => rows.filter((row) => ["pending", "outcome_unknown"].includes(row.status))).catch(() => null) : social ? store.listSocialManualSends(leadId, inboxChannel, { unresolved: true }).catch(() => null) : null,
+          emailChannel || social ? evaluateChannelAutonomy(store, inboxChannel, { configured: emailChannel ? emailCommunicationsConfigured(config) : socialAiEnabled(config, inboxChannel) }) : Promise.resolve(null),
         ]);
         const leadActivities = activities.filter((a) => a.lead_id === leadId);
         const leadOpportunities = opportunities.filter((o) => o.lead_id === leadId);
@@ -7366,37 +7389,53 @@ function buildServer({ config, store, rateLimiter, publicRateLimiter, officeRate
           unresolved === null ? "send_state_unavailable" : unresolved.length ? "unresolved_send" :
           replyPolicy(config, socialLead, inboxChannel) || (channelState === undefined ? "social_takeover_state_unavailable" : socialTakeoverRefusal(channelState, authContext.email))) : null;
         const socialReplyAvailable = Boolean(social && socialOperator && canReply && !socialProblem);
-        const autonomy = describeWhatsAppAutonomyStatus(setting, { officialNumber: config.whatsappDisplayNumber });
+        const latestEmailInbound = emailChannel ? conversations.filter((row) => row.channel === "email" && row.message_role === "user").sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))[0] : null;
+        const latestEmailSubject = latestEmailInbound ? inboundMessageEvents.find((event) => event.channel === "email" && event.payload?.message_id === latestEmailInbound.external_message_id)?.payload?.subject || "" : "";
+        const emailOwnedByMe = Boolean(takeoverActive && authContext.email && String(channelState?.human_owner || "").toLowerCase() === String(authContext.email).toLowerCase());
+        const hasWebsiteEnquiry = emailChannel && !latestEmailInbound && (await store.listTimelineForLead(leadId, 500).catch(() => [])).some((row) => row.event_type === "office_intake_received");
+        const emailReplyReason = !emailChannel ? null : !emailCommunicationsConfigured(config) ? "email_channel_not_configured" : !canReply ? "staff_permission_required" : !lead.email ? "email_recipient_missing" : lead.email_opted_out ? "email_opted_out" : !latestEmailInbound?.external_message_id && !hasWebsiteEnquiry ? "email_thread_unverified" : channelState === undefined ? "email_ownership_unavailable" : !emailOwnedByMe ? "email_takeover_required" : unresolved === null ? "email_send_state_unavailable" : unresolved.length ? "unresolved_send" : null;
+        const emailAutonomy = emailChannel ? socialAutonomy : null;
+        const emailAutonomyAllowed = Boolean(emailAutonomy?.allowed);
+        const autonomy = emailChannel ? { state: "off" } : describeWhatsAppAutonomyStatus(setting, { officialNumber: config.whatsappDisplayNumber });
         const sourceInfo = relationshipWorkspace.leadSourceInfo(lead);
         json(res, 200, {
+          selected_channel: inboxChannel,
           lead: {
-            id: lead.id, display_name: lead.name || lead.company || lead.email || lead.phone || lead.whatsapp_phone || "Unnamed lead", name: lead.name || null, company: lead.company || null, email: lead.email || null, phone: lead.phone || null, whatsapp_phone: lead.whatsapp_phone || null,
+            id: lead.id, display_name: lead.name || lead.company || lead.email || lead.phone || lead.whatsapp_phone || "Unnamed lead", name: lead.name || null, company: lead.company || null, email: lead.email || null, phone: lead.phone || null, whatsapp_phone: lead.whatsapp_phone || null, whatsapp_phone_status: lead.whatsapp_phone_status || "unknown", email_opted_out: Boolean(lead.email_opted_out), contactability_status: lead.contactability_status || "unknown", contactability_channels: Array.isArray(lead.contactability_channels) ? lead.contactability_channels : [],
             role: lead.role || null, location: [lead.city, lead.country].filter(Boolean).join(", ") || lead.location || null, status: relationshipWorkspace.stageOf(lead), qualification: relationshipWorkspace.qualificationOf(lead) || null, owner: lead.owner || null, business_unit: lead.business_unit || null, summary: lead.summary || null,
             next_action: lead.next_action || null, next_action_at: lead.next_action_at || null, created_at: lead.created_at, organization_id: lead.organization_id || null,
           },
           source: sourceInfo,
           thread,
-          ...(social ? { unresolved_sends: (unresolved || []).map((send) => ({
+            ...((social || emailChannel) ? { unresolved_sends: (unresolved || []).map((send) => ({
             id: send.id, state: send.status, channel: send.channel, created_at: send.created_at,
-            may_have_dispatched: Boolean(send.social_dispatch_at),
+            may_have_dispatched: Boolean(send.social_dispatch_at || send.dispatch_at),
           })) } : {}),
           opportunities: leadOpportunities.map((o) => ({ id: o.id, business_unit: o.business_unit, inquiry_type: o.inquiry_type, stage: o.stage, status: o.status, owner: o.owner || null })),
           channel_state: channelState ? { human_status: channelState.human_status, human_owner: channelState.human_owner || null, ai_paused: Boolean(channelState.ai_paused), takeover_started_at: channelState.takeover_started_at || null, last_inbound_at: channelState.last_inbound_at || null, last_outbound_at: channelState.last_outbound_at || null } : { human_status: "auto", human_owner: null, ai_paused: false },
           communication: {
-            ...(inboxChannel !== "whatsapp" ? { inbound_only_channel: inboxChannel } : {}),
+            ...(social ? { inbound_only_channel: inboxChannel } : {}),
+            ...(emailChannel ? { selected_channel: "email", email_reply: { available: !emailReplyReason, reason: emailReplyReason },
+              email_subject: latestEmailSubject,
+              email_takeover: { available: Boolean(canReply), owned_by_me: emailOwnedByMe },
+              email_ai: { enabled: emailAutonomyAllowed, setting_enabled: Boolean(emailAutonomy?.setting?.known && emailAutonomy.setting.enabled), state: emailAutonomy?.state || "unknown_fail_closed", reason: emailAutonomy?.reason || null, selected: Boolean(channelState?.resume_mode === "email_ai" && !channelState?.ai_paused), can_manage: hasPermission(authContext, "manage_integrations"), can_resume: Boolean(emailAutonomyAllowed && !lead.email_opted_out && lead.contactability_status === "allowed" && lead.contactability_channels?.includes("email") && String(lead.primary_channel || "").toLowerCase() === "email") } } : {}),
             ...(social ? { social_reply: { available: socialReplyAvailable, reason: socialReplyAvailable ? null : socialProblem || "staff_permission_required" } } : {}),
             ...(social ? { social_takeover: { available: Boolean(socialOperator && canReply), owned_by_me: Boolean(takeoverActive && authContext.email && String(channelState?.human_owner || "").toLowerCase() === String(authContext.email).toLowerCase()) } } : {}),
             ...(social ? { social_ai: { enabled: Boolean(socialAutonomy?.allowed), setting_enabled: Boolean(socialAutonomy?.setting?.known && socialAutonomy.setting.enabled), state: socialAutonomy?.state || "unknown_fail_closed", reason: socialAutonomy?.reason || null, selected: socialAiActive(channelState),
               can_resume: Boolean(socialAutonomy?.allowed && !replyPolicy(config, socialLead, inboxChannel)) } } : {}),
-            global_autonomous_responses: social ? (socialAutonomy?.allowed ? "on" : socialAutonomy?.state === "unknown_fail_closed" ? "unknown" : "off") : autonomy.state === "on" ? "on" : autonomy.state === "off" ? "off" : "unknown",
+            global_autonomous_responses: emailChannel || social ? (socialAutonomy?.allowed ? "on" : socialAutonomy?.state === "unknown_fail_closed" ? "unknown" : "off") : autonomy.state === "on" ? "on" : autonomy.state === "off" ? "off" : "unknown",
             takeover_active: takeoverActive,
-            mode: takeoverActive ? "human" : social ? (socialAutonomy?.allowed && socialAiActive(channelState) ? "autonomous_allowed" : "autonomous_off") :
+            mode: takeoverActive ? "human" : emailChannel ? (emailAutonomyAllowed && channelState?.resume_mode === "email_ai" && !channelState?.ai_paused ? "autonomous_allowed" : "autonomous_off") : social ? (socialAutonomy?.allowed && socialAiActive(channelState) ? "autonomous_allowed" : "autonomous_off") :
               autonomy.state === "on" ? "autonomous_allowed" : autonomy.state === "off" ? "autonomous_off" : "autonomous_off_unreadable",
-            whatsapp_reply: { available: inboxChannel === "whatsapp" && Boolean(lead.whatsapp_phone) && canReply && takeoverActive && whatsappAdapter.isConfigured(), can_reply_permission: canReply, takeover_required: !takeoverActive, whatsapp_number_known: Boolean(lead.whatsapp_phone) },
+            whatsapp_reply: { available: inboxChannel === "whatsapp" && lead.whatsapp_phone_status === "confirmed" && Boolean(lead.whatsapp_phone) && canReply && takeoverActive && whatsappAdapter.isConfigured(), can_reply_permission: canReply, takeover_required: !takeoverActive, whatsapp_number_known: Boolean(lead.whatsapp_phone), whatsapp_contact_status: lead.whatsapp_phone_status || "unknown" },
+            communication_options: [
+              ...(lead.email ? [{ channel: "email", available: true, eligible: !lead.email_opted_out, reason: lead.email_opted_out ? "email_opted_out" : null, address: lead.email }] : []),
+              ...(lead.phone || lead.whatsapp_phone ? [{ channel: "whatsapp", available: Boolean(lead.whatsapp_phone), eligible: lead.whatsapp_phone_status === "confirmed", reason: lead.whatsapp_phone_status === "confirmed" ? null : lead.whatsapp_phone ? "whatsapp_contact_unverified" : "whatsapp_number_unavailable", address: lead.whatsapp_phone || null, phone: lead.phone || null }] : []),
+            ],
           },
           integrations: {
             whatsapp: { connected: whatsappAdapter.isConfigured(), media_ingestion: "not_verified" },
-            email: { inbound_sync: "not_connected", note: "Website form notifications are not inbound mailbox synchronisation." },
+            email: { inbound_sync: emailCommunicationsConfigured(config) ? "configured" : "not_configured", outbound: emailCommunicationsConfigured(config) ? "configured" : "not_configured", note: "CRM email uses the signed Resend inbound webhook; form notification emails are separate." },
             linkedin: { messaging: "not_connected", lead_gen: "not_verified" },
             facebook: { messaging: "not_connected" }, instagram: { messaging: "not_connected" },
           },
@@ -7455,6 +7494,92 @@ function buildServer({ config, store, rateLimiter, publicRateLimiter, officeRate
         }
         await appendAuditRecord({ store, authContext, action: `communication.outbox.${action}`, resourceType: "communication_outbox", resourceId: action, metadata: { dry_run: action === "reconcile" ? result.dry_run : undefined, scanned_events: result.scanned_events, missing_deliveries: result.missing_deliveries, enqueued: result.enqueued, delivered: result.delivered, error: result.error || null, operator: authContext.email || "" }, req, status: result.ok === false ? "failure" : "success" }).catch(() => null);
         json(res, result.ok === false ? 404 : 200, { ok: result.ok !== false, ...result }, { "x-request-id": ctx.requestId });
+        return;
+      }
+
+      const emailOwnershipMatch = pathname.match(/^\/api\/lead-agents\/admin\/leads\/([^/]+)\/email\/(takeover|release|resume_ai|pause_ai)$/);
+      if (emailOwnershipMatch) {
+        if (req.method !== "POST") { methodNotAllowed(res, "POST"); return; }
+        if (authContext?.type !== "session") { json(res, 403, { error: "staff_session_required" }); return; }
+        authorizePermission(authContext, "manage_takeover");
+        const leadId = decodeURIComponent(emailOwnershipMatch[1]);
+        const action = emailOwnershipMatch[2];
+        if (["resume_ai", "pause_ai"].includes(action)) authorizePermission(authContext, "manage_integrations");
+        const body = await readJsonBody(req, 4096);
+        requireObject(body, "body");
+        const requestId = String(body.client_request_id || "");
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId) || Object.keys(body).some((key) => key !== "client_request_id")) {
+          json(res, 400, { error: "invalid_email_ownership_request" }, { "x-request-id": ctx.requestId }); return;
+        }
+        const lead = await store.getLead(leadId).catch(() => null);
+        const conversations = lead ? await store.listConversationsForLead(leadId, 500).catch(() => []) : [];
+        const timeline = lead ? await store.listTimelineForLead(leadId, 500).catch(() => []) : [];
+        if (!lead || (!conversations.some((row) => row.channel === "email" && row.message_role === "user") && !timeline.some((row) => row.event_type === "office_intake_received"))) {
+          json(res, 404, { error: "email_conversation_not_found" }, { "x-request-id": ctx.requestId }); return;
+        }
+        if (action === "resume_ai") {
+          const policy = await evaluateChannelAutonomy(store, "email", { configured: emailCommunicationsConfigured(config) });
+          if (!policy.allowed || lead.email_opted_out || lead.contactability_status !== "allowed" || !lead.contactability_channels?.includes("email") || String(lead.primary_channel || "").toLowerCase() !== "email") {
+            json(res, 409, { error: policy.allowed ? "email_consent_or_preference_required" : policy.reason || "email_autonomy_off" }, { "x-request-id": ctx.requestId }); return;
+          }
+        }
+        let result;
+        try { result = await store.transitionEmailOwnership({ leadId, action, actorId: authContext.userId, actorEmail: authContext.email, requestId }); }
+        catch { json(res, 503, { error: "email_ownership_state_unavailable" }, { "x-request-id": ctx.requestId }); return; }
+        const outcome = result?.outcome || "email_ownership_state_unavailable";
+        const success = ["taken_over", "already_owned", "released", "ai_resumed", "ai_paused"].includes(outcome);
+        await appendAuditRecord({ store, authContext, action: `communication.email.${action}`, resourceType: "lead", resourceId: leadId,
+          metadata: { outcome, request_id: requestId, ownership_revision: result?.state?.email_ownership_revision ?? null }, req, status: success ? "success" : "failure" }).catch(() => null);
+        if (success && !result.replayed) await store.appendTimelineEvent({ lead_id: leadId, event_type: "email_conversation_ownership", actor: authContext.email,
+          title: ({ taken_over: "Staff took over email conversation", released: "Staff released email conversation; AI remains paused", ai_resumed: "Staff resumed Oyi email responses", ai_paused: "Staff paused Oyi email responses" })[outcome] || "Email conversation state changed",
+          metadata: { outcome, request_id: requestId, ownership_revision: result.state?.email_ownership_revision ?? null } }).catch(() => null);
+        json(res, success ? 200 : outcome === "not_owner" ? 403 : 409, { ok: success, outcome, channel_state: result?.state || null }, { "x-request-id": ctx.requestId });
+        return;
+      }
+
+      const emailReplyMatch = pathname.match(/^\/api\/lead-agents\/admin\/leads\/([^/]+)\/email\/reply(?:\/([a-zA-Z0-9_-]{16,100}))?$/);
+      if (emailReplyMatch) {
+        if (authContext?.type !== "session") { json(res, 403, { error: "staff_session_required" }); return; }
+        authorizePermission(authContext, "manage_takeover");
+        const leadId = decodeURIComponent(emailReplyMatch[1]);
+        if (emailReplyMatch[2]) {
+          if (req.method !== "GET") { methodNotAllowed(res, "GET"); return; }
+          const sends = await store.listEmailSends(leadId);
+          const found = sends.find((row) => row.actor_email === authContext.email && row.client_request_id === emailReplyMatch[2]);
+          json(res, 200, { state: found?.status || "unrecorded", delivery_status: found?.delivery_status || null }, { "cache-control": "no-store" });
+          return;
+        }
+        if (req.method !== "POST") { methodNotAllowed(res, "POST"); return; }
+        if (!emailCommunicationsConfigured(config)) { json(res, 403, { error: "email_channel_not_configured" }); return; }
+        const body = await readJsonBody(req, 128 * 1024);
+        requireObject(body, "body");
+        if (Object.keys(body).some((key) => !["body", "subject", "client_request_id"].includes(key))) { json(res, 400, { error: "invalid_email_reply" }); return; }
+        const text = typeof body.body === "string" ? body.body.trim() : "";
+        const subject = typeof body.subject === "string" ? body.subject.trim() : "";
+        if (!text || text.length > 100_000 || !subject || subject.length > 998 || /[\r\n\0]/.test(subject) || !/^[a-zA-Z0-9_-]{16,100}$/.test(String(body.client_request_id || ""))) {
+          json(res, 400, { error: "invalid_email_reply" }, { "x-request-id": ctx.requestId }); return;
+        }
+        const lead = await store.getLead(leadId).catch(() => null);
+        if (!lead || !lead.email) { json(res, 404, { error: "email_recipient_not_found" }); return; }
+        const conversations = await store.listConversationsForLead(leadId, 500).catch(() => null);
+        if (!conversations) { json(res, 503, { error: "email_conversation_unavailable" }); return; }
+        const inbound = conversations.filter((row) => row.channel === "email" && row.message_role === "user").sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))[0] || null;
+        const state = await store.getLeadChannelState(leadId, "email").catch(() => undefined);
+        if (lead.email_opted_out) { json(res, 409, { error: "email_opted_out" }); return; }
+        if (!state || !["human_active", "human_review"].includes(state.human_status) || String(state.human_owner || "").toLowerCase() !== String(authContext.email || "").toLowerCase()) {
+          json(res, 409, { error: "email_takeover_required" }); return;
+        }
+        const hasWebsiteEnquiry = !inbound && (await store.listTimelineForLead(leadId, 500).catch(() => [])).some((row) => row.event_type === "office_intake_received");
+        if (!inbound?.external_message_id && !hasWebsiteEnquiry) { json(res, 409, { error: "email_thread_unverified" }); return; }
+        const sends = await store.listEmailSends(leadId).catch(() => null);
+        if (!sends) { json(res, 503, { error: "email_send_state_unavailable" }); return; }
+        if (sends.some((row) => ["pending", "outcome_unknown"].includes(row.status))) { json(res, 409, { error: "unresolved_send" }); return; }
+        const latestThreadMessage = conversations.filter((row) => row.channel === "email" && row.external_message_id).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))[0];
+        const outcome = await deliverEmailReply({ config, store, lead, actorEmail: authContext.email, clientRequestId: body.client_request_id,
+          subject, text, inboundMessageId: inbound?.external_message_id || null,
+          headers: latestThreadMessage?.external_message_id?.startsWith("<") ? { "In-Reply-To": latestThreadMessage.external_message_id, References: latestThreadMessage.external_message_id } : {},
+          audit: (action, status, metadata) => appendAuditRecord({ store, authContext, action, resourceType: "lead", resourceId: leadId, metadata, req, status }) });
+        json(res, outcome.httpStatus, outcome.body, { "x-request-id": ctx.requestId });
         return;
       }
 
@@ -7595,6 +7720,10 @@ function buildServer({ config, store, rateLimiter, publicRateLimiter, officeRate
         const to = String(lead?.whatsapp_phone || "").trim();
         if (!lead || !to) {
           json(res, 404, { error: "lead_whatsapp_not_found" }, { "x-request-id": ctx.requestId });
+          return;
+        }
+        if (lead.whatsapp_phone_status !== "confirmed") {
+          json(res, 409, { error: "whatsapp_contact_unverified", status: lead.whatsapp_phone_status || "unknown", detail: "A submitted telephone number is only a candidate. Wait for an inbound WhatsApp message or verified provider delivery before replying." }, { "x-request-id": ctx.requestId });
           return;
         }
         const state = await store.getLeadChannelState(leadId, "whatsapp").catch(() => null);

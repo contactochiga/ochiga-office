@@ -72,6 +72,9 @@ function normalizeLeadInput(input, fallbackSource) {
     email: normalizeEmail(input.email),
     phone: normalizePhone(input.phone),
     whatsapp_phone: normalizePhone(input.whatsapp_phone),
+    whatsapp_phone_status: ["unknown", "unverified", "confirmed", "invalid_recipient", "unavailable"].includes(String(input.whatsapp_phone_status || "").toLowerCase())
+      ? String(input.whatsapp_phone_status).toLowerCase() : "unknown",
+    email_opted_out: input.email_opted_out === true,
     primary_channel: normalizeText(input.primary_channel),
     source_channel: normalizeText(input.source_channel),
     source: normalizeSource(input.source, fallbackSource),
@@ -123,6 +126,8 @@ const PATCH_FIELDS = [
   "email",
   "phone",
   "whatsapp_phone",
+  "whatsapp_phone_status",
+  "email_opted_out",
   "primary_channel",
   "source_channel",
   "source",

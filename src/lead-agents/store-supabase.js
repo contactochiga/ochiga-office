@@ -382,6 +382,7 @@ class SupabaseLeadAgentsStore {
           external_message_id: input.external_message_id || null,
           parent_external_message_id: input.parent_external_message_id || null,
           content: input.content,
+          ...(input.channel === "email" && input.created_at ? { created_at: input.created_at } : {}),
           ...(input.correlation_id ? { correlation_id: input.correlation_id } : {}),
         },
         {
@@ -391,6 +392,10 @@ class SupabaseLeadAgentsStore {
     } catch (error) {
       if (input.correlation_id && error?.response?.status === 409) {
         const raced = await this.client.get(`/conversations?correlation_id=eq.${encodeURIComponent(input.correlation_id)}&limit=1`);
+        if (Array.isArray(raced.data) && raced.data[0]) return raced.data[0];
+      }
+      if (input.channel === "email" && input.external_message_id && error?.response?.data?.code === "23505") {
+        const raced = await this.client.get(`/conversations?channel=eq.email&external_message_id=eq.${encodeURIComponent(input.external_message_id)}&limit=1`);
         if (Array.isArray(raced.data) && raced.data[0]) return raced.data[0];
       }
       throw error;
@@ -415,6 +420,12 @@ class SupabaseLeadAgentsStore {
       `/conversations?lead_id=eq.${leadId}&order=created_at.asc&limit=${limit}`
     );
     return response.data;
+  }
+
+  async findEmailConversationByMessageId(messageId) {
+    const response = await this.client.get(`/conversations?channel=eq.email&external_message_id=eq.${encodeURIComponent(messageId)}&limit=2`);
+    if (!Array.isArray(response.data)) throw new Error("email_thread_lookup_unreadable");
+    return response.data.length === 1 ? response.data[0] : response.data.length > 1 ? { ambiguous: true } : null;
   }
 
   async createDemo(input) {
@@ -909,6 +920,83 @@ class SupabaseLeadAgentsStore {
     return response.data[0] || null;
   }
 
+  async getEmailCoreThread(leadId) {
+    const state = await this.getLeadChannelState(leadId, "email");
+    return String(state?.email_core_thread_id || "");
+  }
+
+  async setEmailCoreThread(leadId, threadId) {
+    return this.upsertLeadChannelState(leadId, "email", { email_core_thread_id: String(threadId || "").slice(0, 200) });
+  }
+
+  async claimEmailSend(input) {
+    const query = `lead_id=eq.${encodeURIComponent(input.lead_id)}&actor_email=eq.${encodeURIComponent(input.actor_email)}&client_request_id=eq.${encodeURIComponent(input.client_request_id)}`;
+    let inserted;
+    try {
+      inserted = await this.client.post("/office_email_send_attempts?on_conflict=lead_id,actor_email,client_request_id", input,
+        { headers: { ...this.selectHeaders(), Prefer: "resolution=ignore-duplicates,return=representation" } });
+    } catch (error) {
+      if (error?.response?.data?.code !== "23505") throw error;
+      const current = await this.client.get(`/office_email_send_attempts?${query}&limit=1`);
+      if (!current.data?.[0]) throw new Error("email_send_claim_unreadable");
+      return { claimed: false, record: current.data[0] };
+    }
+    if (inserted.data?.[0]) return { claimed: true, record: inserted.data[0] };
+    const current = await this.client.get(`/office_email_send_attempts?${query}&limit=1`);
+    if (!current.data?.[0]) throw new Error("email_send_claim_unreadable");
+    return { claimed: false, record: current.data[0] };
+  }
+
+  async claimEmailInbound(providerEmailId) {
+    const response = await this.client.post("/rpc/office_claim_email_inbound", { p_provider_email_id: providerEmailId });
+    return String(response.data || "");
+  }
+
+  async settleEmailInbound(providerEmailId, status, leadId = null) {
+    const response = await this.client.post("/rpc/office_settle_email_inbound", { p_provider_email_id: providerEmailId, p_status: status, p_lead: leadId });
+    return response.data === true;
+  }
+
+  async authorizeEmailDispatch(sendId, actorEmail, autonomous, inboundMessageId) {
+    const response = await this.client.post("/rpc/office_authorize_email_dispatch", {
+      p_send: sendId, p_actor_email: actorEmail, p_ai: Boolean(autonomous), p_expected_inbound_id: inboundMessageId,
+    });
+    return String(response.data || "");
+  }
+
+  async settleEmailSend(sendId, status, providerEmailId = "", rfcMessageId = "", failureReason = "") {
+    const response = await this.client.post("/rpc/office_settle_email_send", {
+      p_send: sendId, p_status: status, p_provider_email_id: providerEmailId || null,
+      p_rfc_message_id: rfcMessageId || null, p_failure_reason: failureReason || null,
+    });
+    return response.data === true;
+  }
+
+  async findEmailSendByProviderId(providerEmailId) {
+    const response = await this.client.get(`/office_email_send_attempts?provider_email_id=eq.${encodeURIComponent(providerEmailId)}&limit=1`);
+    return response.data?.[0] || null;
+  }
+
+  async listEmailSends(leadId) {
+    const response = await this.client.get(`/office_email_send_attempts?lead_id=eq.${encodeURIComponent(leadId)}&order=created_at.asc&limit=500`);
+    if (!Array.isArray(response.data)) throw new Error("email_send_ledger_unreadable");
+    return response.data.map((row) => ({ ...row, channel: "email", body: row.body, provider_message_id: row.rfc_message_id || null }));
+  }
+
+  async updateEmailDelivery(providerEmailId, deliveryStatus) {
+    if (!providerEmailId || !["delivered", "bounced", "complained"].includes(deliveryStatus)) return false;
+    const response = await this.client.patch(`/office_email_send_attempts?provider_email_id=eq.${encodeURIComponent(providerEmailId)}`, { delivery_status: deliveryStatus }, { headers: this.selectHeaders() });
+    return Array.isArray(response.data) && response.data.length === 1;
+  }
+
+  async transitionEmailOwnership({ leadId, action, actorId, actorEmail, requestId }) {
+    const response = await this.client.post("/rpc/office_transition_email_ownership", {
+      p_lead: leadId, p_action: action, p_actor_id: actorId, p_actor_email: actorEmail, p_request_id: requestId,
+    });
+    if (!response.data || typeof response.data.outcome !== "string") throw new Error("email_ownership_transition_malformed");
+    return response.data;
+  }
+
   async upsertLeadChannelState(leadId, channel, patch) {
     // lead_channel_states has a unique(lead_id, channel) constraint, not
     // a plain primary-key-only shape -- PostgREST's merge-duplicates
@@ -1019,21 +1107,17 @@ class SupabaseLeadAgentsStore {
   }
 
   async appendInboundEvent(input) {
-    const response = await this.client.post(
-      "/inbound_events",
-      {
-        channel: input.channel,
-        provider: input.provider,
-        event_type: input.event_type,
-        lead_id: input.lead_id || null,
-        external_event_id: input.external_event_id || null,
-        payload: input.payload || {},
-      },
-      {
-        headers: this.selectHeaders(),
-      }
-    );
-    return response.data[0];
+    const row = { channel: input.channel, provider: input.provider, event_type: input.event_type,
+      lead_id: input.lead_id || null, external_event_id: input.external_event_id || null, payload: input.payload || {} };
+    try {
+      const response = await this.client.post("/inbound_events", row, { headers: this.selectHeaders() });
+      return response.data[0];
+    } catch (error) {
+      if (input.channel !== "email" || error?.response?.data?.code !== "23505") throw error;
+      const existing = await this.client.get(`/inbound_events?channel=eq.email&event_type=eq.${encodeURIComponent(input.event_type)}&external_event_id=eq.${encodeURIComponent(input.external_event_id)}&limit=1`);
+      if (existing.data?.[0]) return existing.data[0];
+      throw error;
+    }
   }
 
   async createNotification(input) {

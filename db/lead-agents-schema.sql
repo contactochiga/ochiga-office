@@ -24,6 +24,8 @@ create table if not exists leads (
 );
 
 alter table leads add column if not exists whatsapp_phone text;
+alter table leads add column if not exists whatsapp_phone_status text not null default 'unknown'
+  check (whatsapp_phone_status in ('unknown', 'unverified', 'confirmed', 'invalid_recipient', 'unavailable'));
 alter table leads add column if not exists primary_channel text;
 alter table leads add column if not exists channel_last_seen_at timestamptz;
 alter table leads add column if not exists unit_count integer;

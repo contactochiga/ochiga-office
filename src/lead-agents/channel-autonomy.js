@@ -6,6 +6,7 @@ const CHANNELS = Object.freeze({
   whatsapp: { key: "whatsapp_autonomous_responses_enabled", label: "WhatsApp" },
   facebook: { key: "facebook_messenger_autonomous_responses_enabled", label: "Facebook Messenger" },
   instagram: { key: "instagram_direct_autonomous_responses_enabled", label: "Instagram Direct" },
+  email: { key: "email_autonomous_responses_enabled", label: "Email" },
 });
 
 async function readChannelAutonomySetting(store, channel) {

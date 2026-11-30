@@ -5,23 +5,12 @@ async function sendOfficeEmail(config, message) {
     return { delivered: false, skipped: true, reason: "missing_recipient" };
   }
   if (provider === "resend" && config.resendApiKey) {
-    const response = await fetch("https://api.resend.com/emails", {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${config.resendApiKey}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        from: config.officeEmailFrom,
-        to,
-        subject: message.subject,
-        text: message.text,
-        html: message.html,
-      }),
-    });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      const error = new Error(payload.message || "email_delivery_failed");
+    let payload;
+    try {
+      payload = await resendRequest(config, "/emails", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ from: config.officeEmailFrom, to, subject: message.subject, text: message.text, html: message.html }) });
+    } catch (cause) {
+      const error = new Error(cause?.message || "email_delivery_failed");
       error.statusCode = 502;
       throw error;
     }
@@ -33,6 +22,30 @@ async function sendOfficeEmail(config, message) {
     reason: "email_provider_not_configured",
     provider: provider || "none",
   };
+}
+
+async function resendRequest(config, pathname, options = {}) {
+  if (!config?.resendApiKey) throw new Error("email_provider_not_configured");
+  const response = await fetch(`https://api.resend.com${pathname}`, {
+    ...options,
+    headers: { authorization: `Bearer ${config.resendApiKey}`, ...(options.headers || {}) },
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(`resend_http_${response.status}`);
+    error.statusCode = response.status;
+    error.providerCode = String(payload?.name || payload?.message || "provider_error").slice(0, 100);
+    throw error;
+  }
+  return payload?.data || payload;
+}
+
+async function sendCustomerEmail(config, message) {
+  const payload = await resendRequest(config, "/emails", { method: "POST", headers: {
+    "content-type": "application/json", ...(message.idempotencyKey ? { "idempotency-key": message.idempotencyKey } : {}),
+  }, body: JSON.stringify({ from: config.officeEmailFrom, to: [message.to], subject: message.subject, text: message.text, html: message.html,
+    ...(message.headers && Object.keys(message.headers).length ? { headers: message.headers } : {}) }) });
+  return { id: String(payload?.id || ""), message_id: String(payload?.message_id || "") };
 }
 
 function staffInviteEmail({ displayName, inviteUrl, role }) {
@@ -88,5 +101,7 @@ module.exports = {
   facilityOwnerInviteEmail,
   passwordResetEmail,
   sendOfficeEmail,
+  sendCustomerEmail,
+  resendRequest,
   staffInviteEmail,
 };

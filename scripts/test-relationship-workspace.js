@@ -61,7 +61,7 @@ async function main() {
     assert.ok(formEntry, "the form submission is a conversation entry"); assert.equal(formEntry.direction, "inbound"); assert.ok(formEntry.text.length > 0);
     assert.equal(formEntry.provenance.table, "crm_activities");
     assert.equal(formThread.source.original_source.kind, "ochiga_website"); assert.notEqual(formThread.source.original_source.kind, "whatsapp", "no fabricated provider");
-    assert.equal(formThread.integrations.email.inbound_sync, "not_connected"); assert.equal(formThread.integrations.linkedin.messaging, "not_connected");
+    assert.equal(formThread.integrations.email.inbound_sync, "not_configured"); assert.equal(formThread.integrations.linkedin.messaging, "not_connected");
     console.log("5/7. Website form renders as an entry; source icons come from real metadata only — PASS");
 
     // WhatsApp: chronological, deduplicated across tables, duplicate provider event handled, suppressed reply shown honestly
@@ -205,6 +205,14 @@ async function main() {
     assert.equal(rw.classifySource("linkedin").kind, "linkedin"); assert.equal(rw.classifySource("").kind, "unknown"); assert.equal(rw.classifySource("totally_new").kind, "other");
     assert.equal(rw.leadSourceInfo({ source: "ochiga_website:general_contact", primary_channel: "whatsapp" }).original_source.kind, "ochiga_website", "original source and delivery channel are kept apart");
     assert.equal(rw.leadSourceInfo({ source: "ochiga_website:general_contact", primary_channel: "whatsapp" }).delivery_channel.kind, "whatsapp");
+    assert.equal(rw.inboxChannel({ source_channel: "website", primary_channel: "website", email: "lead@example.test", whatsapp_phone: "+2348012345678", whatsapp_phone_status: "unverified" }), "email",
+      "a website source does not become the delivery channel; an email-capable dual-contact lead defaults to email rather than an unverified WhatsApp candidate");
+    assert.equal(rw.inboxChannel({ source_channel: "website", primary_channel: "whatsapp", email: "lead@example.test", whatsapp_phone: "+2348012345678" }), "whatsapp",
+      "an explicit WhatsApp preference remains the selected channel");
+    assert.equal(rw.inboxChannel({ source_channel: "website", primary_channel: "phone", email: "lead@example.test", whatsapp_phone: "+2348012345678" }), "email",
+      "a generic phone preference is not silently converted into WhatsApp preference");
+    assert.equal(rw.leadSourceInfo({ source: "getoyi.com:website_enquiry", primary_channel: "website", email: "lead@example.test" }).original_source.kind, "ochiga_website");
+    assert.equal(rw.leadSourceInfo({ source: "getoyi.com:website_enquiry", primary_channel: "website", email: "lead@example.test" }).delivery_channel.kind, "email");
     console.log("7. Source classification never invents providers; source and channel are separate — PASS");
     console.log(JSON.stringify({ status: "PASS", suite: "relationship-workspace" }));
   } finally {

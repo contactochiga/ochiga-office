@@ -51,6 +51,9 @@ class FileLeadAgentsStore {
       runtime_settings: {},
       whatsapp_inbound_claims: {},
       whatsapp_manual_sends: [],
+      office_email_send_attempts: [],
+      office_email_ownership_requests: [],
+      office_email_inbound_claims: {},
       meta_social_pending_receipts: {},
       communication_delivery_outbox: [],
       office_support_mappings: [],
@@ -91,6 +94,7 @@ class FileLeadAgentsStore {
     };
     this.pendingWrite = Promise.resolve();
     this.socialOwnershipLock = Promise.resolve();
+    this.emailOwnershipLock = Promise.resolve();
   }
 
   async init() {
@@ -143,6 +147,9 @@ class FileLeadAgentsStore {
         office_letterhead_config: parsed.office_letterhead_config && typeof parsed.office_letterhead_config === "object" ? parsed.office_letterhead_config : null,
         runtime_settings: parsed.runtime_settings && typeof parsed.runtime_settings === "object" && !Array.isArray(parsed.runtime_settings) ? parsed.runtime_settings : {},
         whatsapp_manual_sends: Array.isArray(parsed.whatsapp_manual_sends) ? parsed.whatsapp_manual_sends : [],
+        office_email_send_attempts: Array.isArray(parsed.office_email_send_attempts) ? parsed.office_email_send_attempts : [],
+        office_email_ownership_requests: Array.isArray(parsed.office_email_ownership_requests) ? parsed.office_email_ownership_requests : [],
+        office_email_inbound_claims: parsed.office_email_inbound_claims && typeof parsed.office_email_inbound_claims === "object" ? parsed.office_email_inbound_claims : {},
         meta_social_pending_receipts: parsed.meta_social_pending_receipts || {},
         communication_delivery_outbox: Array.isArray(parsed.communication_delivery_outbox) ? parsed.communication_delivery_outbox : [],
         whatsapp_inbound_claims: parsed.whatsapp_inbound_claims && typeof parsed.whatsapp_inbound_claims === "object" && !Array.isArray(parsed.whatsapp_inbound_claims) ? parsed.whatsapp_inbound_claims : {},
@@ -243,6 +250,8 @@ class FileLeadAgentsStore {
       email: input.email || "",
       phone: input.phone || "",
       whatsapp_phone: input.whatsapp_phone || "",
+      whatsapp_phone_status: ["unknown", "unverified", "confirmed", "invalid_recipient", "unavailable"].includes(input.whatsapp_phone_status) ? input.whatsapp_phone_status : "unknown",
+      email_opted_out: input.email_opted_out === true,
       primary_channel: input.primary_channel || "",
       channel_last_seen_at: input.channel_last_seen_at || "",
       source: input.source || "",
@@ -591,6 +600,10 @@ class FileLeadAgentsStore {
   }
 
   async appendConversation(input) {
+    if (input.channel === "email" && input.external_message_id) {
+      const existingEmail = this.state.conversations.find((item) => item.channel === "email" && item.external_message_id === input.external_message_id);
+      if (existingEmail) return existingEmail;
+    }
     // correlation_id (the manual-send id) is unique: a repeated persistence attempt returns the existing row instead of creating a second one.
     if (input.correlation_id) {
       const existing = this.state.conversations.find((c) => c.correlation_id === input.correlation_id);
@@ -606,7 +619,8 @@ class FileLeadAgentsStore {
       parent_external_message_id: input.parent_external_message_id || "",
       content: input.content,
       correlation_id: input.correlation_id || null,
-      created_at: this.nowIso(),
+      created_at: input.channel === "email" && input.created_at && Number.isFinite(Date.parse(input.created_at))
+        ? new Date(input.created_at).toISOString() : this.nowIso(),
     };
 
     this.state.conversations.push(item);
@@ -631,6 +645,11 @@ class FileLeadAgentsStore {
       .filter((item) => item.lead_id === leadId)
       .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)))
       .slice(-limit);
+  }
+
+  async findEmailConversationByMessageId(messageId) {
+    const rows = this.state.conversations.filter((row) => row.channel === "email" && row.external_message_id === messageId);
+    return rows.length === 1 ? rows[0] : rows.length > 1 ? { ambiguous: true } : null;
   }
 
   async createDemo(input) {
@@ -1250,6 +1269,8 @@ class FileLeadAgentsStore {
       last_outbound_at:
         patch.last_outbound_at ?? (index === -1 ? null : this.state.lead_channel_states[index].last_outbound_at),
       social_ownership_revision: patch.social_ownership_revision ?? (index === -1 ? 0 : this.state.lead_channel_states[index].social_ownership_revision || 0),
+      email_ownership_revision: patch.email_ownership_revision ?? (index === -1 ? 0 : this.state.lead_channel_states[index].email_ownership_revision || 0),
+      email_core_thread_id: patch.email_core_thread_id ?? (index === -1 ? "" : this.state.lead_channel_states[index].email_core_thread_id || ""),
       created_at: index === -1 ? this.nowIso() : this.state.lead_channel_states[index].created_at,
       updated_at: this.nowIso(),
     };
@@ -1265,6 +1286,133 @@ class FileLeadAgentsStore {
   // Durable runtime settings (key -> {key, value, updated_by, updated_at}); a missing key is null, never an invented default.
   async getRuntimeSetting(key) {
     return this.state.runtime_settings[key] || null;
+  }
+
+  async getEmailCoreThread(leadId) {
+    return String((await this.getLeadChannelState(leadId, "email"))?.email_core_thread_id || "");
+  }
+
+  async setEmailCoreThread(leadId, threadId) {
+    return this.upsertLeadChannelState(leadId, "email", { email_core_thread_id: String(threadId || "").slice(0, 200) });
+  }
+
+  async claimEmailSend(input) {
+    const existing = this.state.office_email_send_attempts.find((row) => row.lead_id === input.lead_id && row.actor_email === input.actor_email && row.client_request_id === input.client_request_id);
+    if (existing) return { claimed: false, record: existing };
+    const record = { id: crypto.randomUUID(), ...input, status: "pending", delivery_status: "pending", provider_email_id: null, rfc_message_id: null, dispatch_at: null, created_at: this.nowIso(), settled_at: null };
+    this.state.office_email_send_attempts.push(record);
+    await this.persist();
+    return { claimed: true, record };
+  }
+
+  async claimEmailInbound(providerEmailId) {
+    const id = String(providerEmailId || "");
+    if (!id || id.length > 200) return "invalid";
+    const current = this.state.office_email_inbound_claims[id];
+    if (!current) {
+      this.state.office_email_inbound_claims[id] = { status: "processing", claimed_at: this.nowIso(), lead_id: null };
+      await this.persist();
+      return "claimed";
+    }
+    if (current.status === "completed") return "duplicate";
+    if (current.status === "retryable" || Date.now() - Date.parse(current.claimed_at) > 5 * 60 * 1000) {
+      Object.assign(current, { status: "processing", claimed_at: this.nowIso() });
+      await this.persist();
+      return "claimed";
+    }
+    return "in_progress";
+  }
+
+  async settleEmailInbound(providerEmailId, status, leadId = null) {
+    const current = this.state.office_email_inbound_claims[String(providerEmailId || "")];
+    if (!current || current.status !== "processing" || !["retryable", "completed"].includes(status)) return false;
+    Object.assign(current, { status, lead_id: leadId || current.lead_id || null, completed_at: status === "completed" ? this.nowIso() : null });
+    await this.persist();
+    return true;
+  }
+
+  async authorizeEmailDispatch(sendId, actorEmail, autonomous, inboundMessageId) {
+    const work = async () => {
+    const row = this.state.office_email_send_attempts.find((item) => item.id === sendId);
+    if (!row || row.status !== "pending" || row.dispatch_at || row.actor_email.toLowerCase() !== String(actorEmail || "").toLowerCase()) return "email_send_claim_unavailable";
+    const lead = this.state.leads.find((item) => item.id === row.lead_id);
+    const state = this.state.lead_channel_states.find((item) => item.lead_id === row.lead_id && item.channel === "email");
+    if (!lead || String(lead.email || "").toLowerCase() !== row.recipient.toLowerCase() || lead.email_opted_out) return "email_recipient_or_optout_invalid";
+    if (!state) return "email_ownership_unavailable";
+    const earlierPending = this.state.office_email_send_attempts.some((item) => item.lead_id === row.lead_id && item.id !== row.id &&
+      (item.status === "outcome_unknown" || (item.status === "pending" && (item.dispatch_at || item.created_at < row.created_at ||
+        (item.created_at === row.created_at && item.id.localeCompare(row.id) < 0)))));
+    if (earlierPending) return "unresolved_send";
+    if (autonomous) {
+      if (this.state.runtime_settings.email_autonomous_responses_enabled?.value !== true) return "email_autonomy_off";
+      if (state.human_status !== "auto" || state.ai_paused || state.resume_mode !== "email_ai" || row.actor_email !== "oyi_email_autonomy" || lead.contactability_status !== "allowed" || !lead.contactability_channels?.includes("email")) return "email_ai_policy_blocked";
+    } else if (!(["human_active", "human_review"].includes(state.human_status) && state.human_owner?.toLowerCase() === String(actorEmail || "").toLowerCase())) return "email_takeover_required";
+    if (inboundMessageId && !this.state.conversations.some((message) => message.lead_id === row.lead_id && message.channel === "email" && message.message_role === "user" && message.external_message_id === inboundMessageId)) return "email_thread_unverified";
+    if (!autonomous && !inboundMessageId && !this.state.timeline_events.some((event) => event.lead_id === row.lead_id && event.event_type === "office_intake_received")) return "email_thread_unverified";
+    row.dispatch_at = this.nowIso();
+    await this.persist();
+    return "authorized";
+    };
+    const result = this.emailOwnershipLock.then(work, work);
+    this.emailOwnershipLock = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  async settleEmailSend(sendId, status, providerEmailId = "", rfcMessageId = "", failureReason = "") {
+    const row = this.state.office_email_send_attempts.find((item) => item.id === sendId);
+    if (!row || row.status !== "pending" || (status === "not_sent" ? Boolean(row.dispatch_at) : !row.dispatch_at)) return false;
+    Object.assign(row, { status, delivery_status: status === "provider_accepted" ? "sent" : status === "outcome_unknown" ? "unknown" : status === "provider_rejected" ? "rejected" : status === "not_sent" ? "not_sent" : "pending", provider_email_id: providerEmailId || null, rfc_message_id: rfcMessageId || null, failure_reason: failureReason || null, settled_at: this.nowIso() });
+    await this.persist();
+    return true;
+  }
+
+  async findEmailSendByProviderId(providerEmailId) {
+    return this.state.office_email_send_attempts.find((row) => row.provider_email_id === providerEmailId) || null;
+  }
+
+  async listEmailSends(leadId) {
+    return this.state.office_email_send_attempts.filter((row) => row.lead_id === leadId).sort((a, b) => a.created_at.localeCompare(b.created_at)).map((row) => ({ ...row, channel: "email", provider_message_id: row.rfc_message_id || null }));
+  }
+
+  async updateEmailDelivery(providerEmailId, deliveryStatus) {
+    const row = this.state.office_email_send_attempts.find((item) => item.provider_email_id === providerEmailId);
+    if (!row || !["delivered", "bounced", "complained"].includes(deliveryStatus)) return false;
+    row.delivery_status = deliveryStatus;
+    await this.persist();
+    return true;
+  }
+
+  async transitionEmailOwnership({ leadId, action, actorId, actorEmail, requestId }) {
+    const work = async () => {
+      const prior = this.state.office_email_ownership_requests.find((row) => row.lead_id === leadId && row.request_id === requestId);
+      if (prior) return prior.action === action && prior.actor_id === actorId ? { ...prior.result, replayed: true } : { outcome: "email_ownership_request_conflict" };
+      if (!this.state.conversations.some((row) => row.lead_id === leadId && row.channel === "email" && row.message_role === "user") &&
+          !this.state.timeline_events.some((row) => row.lead_id === leadId && row.event_type === "office_intake_received")) return { outcome: "email_conversation_not_found" };
+      let state = await this.getLeadChannelState(leadId, "email") || await this.upsertLeadChannelState(leadId, "email", { human_status: "auto", resume_mode: "manual_only" });
+      let outcome;
+      const owner = String(state.human_owner || "").toLowerCase();
+      if (action === "takeover") {
+        if (["human_active", "human_review"].includes(state.human_status)) outcome = owner === actorEmail.toLowerCase() ? "already_owned" : "owned_by_another";
+        else { state = await this.upsertLeadChannelState(leadId, "email", { human_status: "human_active", human_owner: actorEmail, ai_paused: true, takeover_started_at: this.nowIso(), takeover_reason: "email_staff_takeover", resume_mode: "manual_only", email_ownership_revision: Number(state.email_ownership_revision || 0) + 1 }); outcome = "taken_over"; }
+      } else if (action === "release") {
+        if (!["human_active", "human_review"].includes(state.human_status)) outcome = "not_owned";
+        else if (owner !== actorEmail.toLowerCase()) outcome = "not_owner";
+        else { state = await this.upsertLeadChannelState(leadId, "email", { human_status: "auto", human_owner: null, takeover_started_at: null, takeover_reason: "email_staff_release", email_ownership_revision: Number(state.email_ownership_revision || 0) + 1 }); outcome = "released"; }
+      } else if (action === "pause_ai") {
+        if (["human_active", "human_review"].includes(state.human_status)) outcome = owner === actorEmail.toLowerCase() ? "not_in_ai_mode" : "not_owner";
+        else { state = await this.upsertLeadChannelState(leadId, "email", { ai_paused: true, resume_mode: "manual_only", email_ownership_revision: Number(state.email_ownership_revision || 0) + 1 }); outcome = "ai_paused"; }
+      } else if (action === "resume_ai") {
+        if (["human_active", "human_review"].includes(state.human_status)) outcome = owner === actorEmail.toLowerCase() ? "human_owns_conversation" : "not_owner";
+        else { state = await this.upsertLeadChannelState(leadId, "email", { ai_paused: false, resume_mode: "email_ai", email_ownership_revision: Number(state.email_ownership_revision || 0) + 1 }); outcome = "ai_resumed"; }
+      } else outcome = "invalid_action";
+      const result = { outcome, replayed: false, state };
+      this.state.office_email_ownership_requests.push({ lead_id: leadId, request_id: requestId, action, actor_id: actorId, result, created_at: this.nowIso() });
+      await this.persist();
+      return result;
+    };
+    const result = this.emailOwnershipLock.then(work, work);
+    this.emailOwnershipLock = result.then(() => undefined, () => undefined);
+    return result;
   }
 
   async setRuntimeSetting(key, value, actor) {
@@ -1339,6 +1487,10 @@ class FileLeadAgentsStore {
   }
 
   async appendInboundEvent(input) {
+    if (input.channel === "email" && input.external_event_id) {
+      const existing = this.state.inbound_events.find((row) => row.channel === "email" && row.event_type === input.event_type && row.external_event_id === input.external_event_id);
+      if (existing) return existing;
+    }
     const event = {
       id: crypto.randomUUID(),
       channel: input.channel,

@@ -11634,7 +11634,7 @@ async function renderWhatsAppAutonomyPanel(outlet, token) {
       return;
     }
     const grid = el(`<div class="fact-grid" style="grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;"></div>`);
-    for (const channel of ["whatsapp", "facebook", "instagram"]) {
+    for (const channel of ["whatsapp", "facebook", "instagram", "email"]) {
       const status = channels[channel];
       if (!status) continue;
       const known = status.state !== "unknown_fail_closed";
@@ -18882,7 +18882,7 @@ async function boot() {
 // Customer-facing external communications only; staff Messages (staff_conversations) are a separate system and are never shown here.
 // Data comes from the authorized read model: GET /api/lead-agents/admin/crm/relationships[/:leadId]. Manual WhatsApp replies reuse the existing governed endpoint.
 // ---------------------------------------------------------------
-const relState = { seenActivity: "", mode: null, lastLeadId: null, stage: "", businessUnit: "", facets: { stages: [], business_units: [] }, items: [], total: 0, offset: 0, q: "", filter: "all", scope: null, leadId: null, opportunityId: "", data: null, entries: [], nextBefore: null, hasMore: false, token: 0 };
+const relState = { seenActivity: "", mode: null, lastLeadId: null, stage: "", businessUnit: "", facets: { stages: [], business_units: [] }, items: [], total: 0, offset: 0, q: "", filter: "all", scope: null, leadId: null, opportunityId: "", channel: "", data: null, entries: [], nextBefore: null, hasMore: false, token: 0 };
 
 async function apiRelInbox(params) {
   const qs = new URLSearchParams();
@@ -18933,7 +18933,7 @@ function relDeliveryText(entry) {
     if (d.state === "provider_accepted" || d.state === "sent") return "Accepted by Meta — delivery not confirmed";
     if (d.state === "unverified") return "Send status unverified";
   }
-  const map = { read: "Read", delivered: "Delivered", sent: "Sent (provider confirmed)", failed: "Failed", unverified: "Accepted by provider — delivery not confirmed", pending: "Sending — not yet confirmed by WhatsApp", outcome_unknown: "Outcome unknown — it may or may not have been sent. Do not resend.", rejected: "Not sent — WhatsApp refused it", not_sent: "Not sent", not_applicable: "" };
+  const map = { read: "Read", delivered: "Delivered", sent: "Sent (provider confirmed)", provider_accepted: "Accepted by provider — delivery not confirmed", failed: "Failed", bounced: "Bounced", complained: "Complaint recorded", unverified: "Accepted by provider — delivery not confirmed", pending: "Sending — not yet confirmed", outcome_unknown: "Outcome unknown — it may or may not have been sent. Do not resend.", unknown: "Outcome unknown — do not resend.", rejected: "Not sent — provider refused it", not_sent: "Not sent", not_applicable: "" };
   return map[d.state] || "";
 }
 function relOriginText(entry) {
@@ -18975,7 +18975,7 @@ function renderRelInboxRow(item) {
   row.addEventListener("click", () => {
     // Leads workspace: the URL carries the selection (#/crm/leads/:id) so Back/Forward and refresh work; the route handler changes the selection in place.
     if (relState.mode === "leads") { navigate(`crm/leads/${item.lead_id}`); return; }
-    relState.leadId = item.lead_id; relState.opportunityId = ""; relLoadThread(true); relMarkActive();
+    relState.leadId = item.lead_id; relState.opportunityId = ""; relState.channel = ""; relLoadThread(true); relMarkActive();
   });
   row.addEventListener("keydown", (e) => { if (e.key === "Enter") row.click(); });
   return row;
@@ -19071,7 +19071,7 @@ function renderRelEntry(entry) {
   const chan = entry.channel ? (CHANNEL_NAMES[entry.channel] || titleCase(String(entry.channel).replace(/_/g, " "))) : "";
   const row = el(`
     <div class="messages-bubble-row ${mine ? "mine" : "theirs"}${["pending", "provider_accepted", "outcome_unknown", "rejected", "not_sent"].includes(entry.delivery && entry.delivery.state) ? " rel-unconfirmed" : ""}">
-      <div class="rel-bubble-head">${escapeHtml(entry.sender === "customer" ? "Customer" : entry.sender)}${chan ? ` · ${escapeHtml(chan)}` : ""}</div>
+      <div class="rel-bubble-head">${escapeHtml(entry.sender === "customer" ? "Customer" : entry.sender)}${chan ? ` · ${escapeHtml(chan)}` : ""}${entry.subject ? ` · ${escapeHtml(entry.subject)}` : ""}</div>
       <div class="messages-bubble">${escapeHtml(entry.text || "")}</div>
       <div class="messages-bubble-meta"><span>${escapeHtml(relTime(entry.occurred_at))}</span><span>${escapeHtml(relOriginText(entry))}</span>${delivery ? `<span class="rel-delivery rel-delivery-${escapeHtml(entry.delivery.state)}">${escapeHtml(delivery)}</span>` : ""}</div>
       ${entry.reply_suppressed ? `<div class="rel-suppressed">${escapeHtml(entry.reply_suppressed.text)}</div>` : ""}
@@ -19114,7 +19114,7 @@ async function relLoadThread(reset) {
   const myToken = ++relState.token;
   if (reset) { threadPane.innerHTML = ""; threadPane.appendChild(skeletonPanel(5)); detailsPane.innerHTML = ""; }
   try {
-    const data = await apiRelThread(relState.leadId, { limit: 50, opportunity_id: relState.opportunityId });
+    const data = await apiRelThread(relState.leadId, { limit: 50, opportunity_id: relState.opportunityId, channel: relState.channel });
     if (myToken !== relState.token) return;
     // a refresh must never eat what the staff member is typing or yank the scroll position
     const draftBox = document.querySelector(".rel-send textarea");
@@ -19122,6 +19122,7 @@ async function relLoadThread(reset) {
     const oldScroll = document.getElementById("relScroll");
     const keepScroll = !reset && oldScroll ? { top: oldScroll.scrollTop, nearBottom: oldScroll.scrollHeight - oldScroll.scrollTop - oldScroll.clientHeight < 80 } : null;
     relState.data = data;
+    relState.channel = data.selected_channel || relState.channel;
     relState.lastLeadId = data.lead.id;
     relState.entries = data.thread.entries;
     relState.nextBefore = data.thread.next_before;
@@ -19162,6 +19163,26 @@ function relRenderThreadPane(pane, data) {
   head.querySelector(".rel-details-toggle").addEventListener("click", () => document.querySelector(".rel-page")?.classList.toggle("rel-details-open"));
   pane.appendChild(head);
 
+  const options = Array.isArray(data.communication.communication_options) ? data.communication.communication_options.slice() : [];
+  if (data.communication.inbound_only_channel && !options.some((item) => item.channel === data.communication.inbound_only_channel)) {
+    options.push({ channel: data.communication.inbound_only_channel, available: true, eligible: true });
+  }
+  if (options.length > 1) {
+    const picker = el('<label class="rel-channel-picker"><span>Conversation channel</span><select class="rel-select" aria-label="Conversation channel"></select></label>');
+    const select = picker.querySelector("select");
+    const labels = { email: "Email", whatsapp: "WhatsApp", facebook: "Facebook Messenger", instagram: "Instagram Direct" };
+    options.forEach((item) => {
+      const option = document.createElement("option");
+      option.value = item.channel;
+      option.textContent = item.eligible ? labels[item.channel] || item.channel : `${labels[item.channel] || item.channel} (not verified)`;
+      option.disabled = !item.eligible;
+      option.selected = item.channel === relState.channel;
+      select.appendChild(option);
+    });
+    select.addEventListener("change", () => { relState.channel = select.value; relLoadThread(true); });
+    pane.appendChild(picker);
+  }
+
   if (data.opportunities.length > 1 || relState.opportunityId) {
     const bar = el(`<div class="rel-oppbar"></div>`);
     const mk = (id, label) => {
@@ -19181,7 +19202,7 @@ function relRenderThreadPane(pane, data) {
     earlier.addEventListener("click", async () => {
       earlier.disabled = true;
       try {
-        const older = await apiRelThread(relState.leadId, { limit: 50, before: relState.nextBefore, opportunity_id: relState.opportunityId });
+        const older = await apiRelThread(relState.leadId, { limit: 50, before: relState.nextBefore, opportunity_id: relState.opportunityId, channel: relState.channel });
         relState.entries = older.thread.entries.concat(relState.entries);
         relState.nextBefore = older.thread.next_before; relState.hasMore = older.thread.has_more;
         const previousHeight = scroll.scrollHeight;
@@ -19200,7 +19221,7 @@ function relRenderThreadPane(pane, data) {
   if (data.unresolved_sends?.length) {
     const notice = el(`<div class="rel-note" role="status"></div>`);
     notice.textContent = data.unresolved_sends.some((send) => send.may_have_dispatched)
-      ? "A reply may have reached Meta. Do not resend; ask an integration operator to verify the outcome."
+      ? `A ${relState.channel} reply may have reached its provider. Do not resend; ask an integration operator to verify the outcome.`
       : "A reply is still being prepared. Refresh the thread before trying again.";
     pane.appendChild(notice);
   }
@@ -19208,9 +19229,135 @@ function relRenderThreadPane(pane, data) {
   requestAnimationFrame(() => { scroll.scrollTop = scroll.scrollHeight; });
 }
 
+function relRenderEmailComposer(data, wrap) {
+  const lead = data.lead;
+  const c = data.communication;
+  const owner = data.channel_state.human_owner;
+  const ownedByMe = Boolean(c.email_takeover?.owned_by_me);
+  const active = Boolean(data.communication.takeover_active);
+  const invoke = async (action, button, successText) => {
+    button.disabled = true;
+    try {
+      await api(`/api/lead-agents/admin/leads/${encodeURIComponent(lead.id)}/email/${action}`, {
+        method: "POST", body: { client_request_id: newRelRequestId() },
+      });
+      toast(successText);
+      await relLoadThread(false);
+    } catch (err) {
+      toast(err.data?.error || err.message || "Could not update the email conversation.", "error");
+      button.disabled = false;
+    }
+  };
+  const modeText = c.mode === "human" ? `Human conversation${owner ? ` — owned by ${owner}` : ""}` :
+    c.email_ai?.state === "on" ? (c.email_ai.selected ? "Oyi email responses active for eligible inbound messages" : "Email autonomy enabled; conversation remains manual until handed back") :
+      c.email_ai?.state === "unknown_fail_closed" ? "Email autonomy state unreadable — treated as OFF" : "Email autonomous responses OFF";
+  wrap.appendChild(el(`<div class="rel-modeline"><span class="rel-mode rel-mode-${escapeHtml(c.mode || "autonomous_off")}">${escapeHtml(modeText)}</span></div>`));
+
+  if (c.email_takeover?.available) {
+    if (active && !ownedByMe) {
+      wrap.appendChild(el(`<div class="rel-note">This email conversation is owned by ${escapeHtml(owner || "another staff member")}.</div>`));
+    } else {
+      const action = ownedByMe ? "release" : "takeover";
+      const button = el(`<button type="button" class="btn ${ownedByMe ? "btn-sm" : "btn-primary btn-sm"}">${ownedByMe ? "Release ownership" : "Take over conversation"}</button>`);
+      button.addEventListener("click", () => invoke(action, button, ownedByMe ? "Ownership released. Oyi remains paused until explicitly resumed." : "You now own this email conversation."));
+      wrap.appendChild(button);
+      if (ownedByMe) wrap.appendChild(el('<div class="rel-note">Release ownership and resume Oyi are separate actions.</div>'));
+    }
+  }
+  if ((c.email_ai?.selected || c.email_ai?.can_resume) && c.email_ai?.can_manage) {
+    const pause = Boolean(c.email_ai.selected);
+    const button = el(`<button type="button" class="btn btn-sm">${pause ? "Pause Oyi email replies" : "Hand back to Oyi"}</button>`);
+    button.addEventListener("click", () => invoke(pause ? "pause_ai" : "resume_ai", button, pause ? "Oyi email replies paused." : "Oyi may respond to new eligible email messages."));
+    wrap.appendChild(button);
+  }
+
+  const reasonText = {
+    email_channel_not_configured: "Email replies are not configured on this server.",
+    staff_permission_required: "Your role cannot send customer email replies.",
+    email_recipient_missing: "This lead has no valid email address.",
+    email_opted_out: "Email replies are blocked because this customer opted out.",
+    email_thread_unverified: "No verified customer email or website enquiry is available to reply to.",
+    email_ownership_unavailable: "Ownership could not be verified. No email was sent.",
+    email_takeover_required: "Take over this conversation before replying.",
+    email_send_state_unavailable: "Email send history could not be verified. Replies are paused.",
+    unresolved_send: "A previous email send is unresolved. Do not resend until its outcome is checked.",
+  }[c.email_reply?.reason];
+  if (!c.email_reply?.available) {
+    wrap.appendChild(el(`<div class="rel-locked">${escapeHtml(reasonText || "Staff email replies are unavailable for this conversation.")}</div>`));
+    return wrap;
+  }
+
+  const attemptKey = `office:email-reply:${JSON.stringify([state.admin?.id || currentEmail(), lead.id])}`;
+  let attempts;
+  let previous;
+  try {
+    if (!navigator.locks || !window.crypto?.subtle) throw new Error("Secure browser storage required");
+    attempts = socialReplyAttempts({ storage: localStorage, locks: navigator.locks, createId: newRelRequestId,
+      digest: async (value) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))), (byte) => byte.toString(16).padStart(2, "0")).join("") });
+    previous = attempts.read(attemptKey);
+  } catch {
+    wrap.appendChild(el('<div class="rel-locked">Secure browser storage is unavailable. Email replies are paused.</div>'));
+    return wrap;
+  }
+  const replyPath = `/api/lead-agents/admin/leads/${encodeURIComponent(lead.id)}/email/reply`;
+  const recover = async (id) => {
+    const result = await api(`${replyPath}/${encodeURIComponent(id)}`, { cache: "no-store" });
+    await attempts.settle(attemptKey, id, result.state);
+    return result.state;
+  };
+  if (previous) {
+    const check = el('<button type="button" class="btn btn-sm">Check previous email</button>');
+    check.addEventListener("click", async () => {
+      check.disabled = true;
+      try {
+        const outcome = await recover(previous.id);
+        toast(outcome === "unrecorded" ? "No send record found. Confirm the same message was not sent before retrying." : `Previous email: ${String(outcome).replace(/_/g, " ")}.`);
+        await relLoadThread(false);
+      } catch { toast("Could not verify the previous email. Do not submit a replacement.", "error"); check.disabled = false; }
+    });
+    wrap.appendChild(check);
+  }
+  const defaultSubject = /^re:/i.test(c.email_subject || "") ? c.email_subject : c.email_subject ? `Re: ${c.email_subject}` : "Re: your enquiry";
+  const form = el(`<form class="messages-composer rel-send rel-email-send"><input name="subject" maxlength="998" required aria-label="Email subject" placeholder="Subject" value="${escapeHtml(previous?.subject || defaultSubject)}" /><textarea rows="3" maxlength="100000" placeholder="Reply to ${escapeHtml(lead.email)}…" aria-label="Email reply" required></textarea><button type="submit" class="btn btn-primary btn-sm">Send email</button></form>`);
+  const subject = form.querySelector('input[name="subject"]');
+  const text = form.querySelector("textarea");
+  let requestId = newRelRequestId();
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const body = text.value.trim();
+    const title = subject.value.trim();
+    if (!body || !title) return;
+    const button = form.querySelector("button");
+    button.disabled = true; text.disabled = true; subject.disabled = true;
+    try {
+      const pending = attempts.read(attemptKey);
+      if (pending && await recover(pending.id) !== "unrecorded") {
+        toast("Previous email checked. Review its status before sending another.");
+        await relLoadThread(false);
+        return;
+      }
+      requestId = await attempts.prepare(attemptKey, `${title}\n${body}`, pending?.id);
+      const result = await api(replyPath, { method: "POST", body: { subject: title, body, client_request_id: requestId } });
+      await attempts.settle(attemptKey, requestId, result?.state);
+      requestId = newRelRequestId();
+      if (result?.error === "outcome_unknown") toast("Email outcome is unknown. Do not resend; verify it with the provider.", "error");
+      else toast(result.recorded === false ? "Provider accepted the email; CRM history is being reconciled." : "Email accepted by the provider. Delivery status will update separately.");
+      await relLoadThread(false);
+    } catch (err) {
+      const settled = await attempts.settle(attemptKey, requestId, err.data?.state).catch(() => false);
+      toast(err.data?.error || err.message || "Email reply not verified. Check the previous attempt before retrying.", "error");
+      if (settled) { text.value = ""; await relLoadThread(false); return; }
+      button.disabled = false; text.disabled = false; subject.disabled = false;
+    }
+  });
+  wrap.appendChild(form);
+  return wrap;
+}
+
 function relRenderComposer(data) {
   const wrap = el(`<div class="messages-composer-wrap rel-composer"></div>`);
   const c = data.communication;
+  if (data.selected_channel === "email") return relRenderEmailComposer(data, wrap);
   const social = Boolean(c.inbound_only_channel);
   const channel = c.inbound_only_channel || "whatsapp";
   const label = channel === "instagram" ? "Instagram" : channel === "facebook" ? "Messenger" : "WhatsApp";
@@ -19409,7 +19556,8 @@ function relRenderDetailsPane(pane, data) {
   const section = (title, html, open = true) => el(`<details class="rel-section" ${open ? "open" : ""}><summary>${escapeHtml(title)}</summary><div class="rel-section-body">${html}</div></details>`);
   const row = (label, value) => (value === null || value === undefined || String(value).trim() === "" ? "" : `<div class="rel-fact"><span>${escapeHtml(label)}</span><b>${escapeHtml(value)}</b></div>`);
   pane.appendChild(el(`<div class="rel-details-head"><div class="messages-avatar xl">${escapeHtml(relInitials(lead.display_name))}</div><div class="rel-details-name">${escapeHtml(lead.display_name)}</div><div class="rel-faint">${escapeHtml(lead.role || "")}</div></div>`));
-  pane.appendChild(section("Identity", row("Phone", lead.phone) + row("WhatsApp", lead.whatsapp_phone) + row("Email", lead.email) + row("Organization", lead.company) + row("Location", lead.location)));
+  const waStatus = { unknown: "Unverified", unverified: "Unverified candidate", confirmed: "Confirmed from WhatsApp conversation", invalid_recipient: "Provider-confirmed invalid recipient", unavailable: "Unavailable" }[lead.whatsapp_phone_status] || "Unverified";
+  pane.appendChild(section("Identity", row("Phone", lead.phone) + row("WhatsApp contact status", lead.whatsapp_phone ? waStatus : "No WhatsApp number") + row("WhatsApp", lead.whatsapp_phone) + row("Email", lead.email) + row("Email consent", lead.email_opted_out ? "Opted out" : lead.contactability_channels?.includes("email") ? "Allowed by recorded preference/consent" : "Not established") + row("Organization", lead.company) + row("Location", lead.location)));
   pane.appendChild(section("Source", row("Original source", data.source.original_source.label) + row("Raw source value", data.source.original_source.raw) + row("Communication channel", data.source.delivery_channel.kind === "unknown" ? "" : data.source.delivery_channel.label) + row("Form / inquiry", data.source.source_form ? titleCase(String(data.source.source_form).replace(/_/g, " ")) : "") + row("First contact", lead.created_at ? new Date(lead.created_at).toLocaleDateString() : "")));
   pane.appendChild(section("CRM", row("Stage", lead.status ? titleCase(lead.status) : "") + row("Qualification", lead.qualification ? titleCase(lead.qualification) : "") + row("Owner", lead.owner) + row("Business unit", lead.business_unit ? titleCase(lead.business_unit) : "")));
   const opps = el(`<div></div>`);
@@ -19434,7 +19582,7 @@ function relRenderDetailsPane(pane, data) {
   const filesSection = section("Files", ""); filesSection.querySelector(".rel-section-body").appendChild(filesBody); pane.appendChild(filesSection);
   pane.appendChild(section("Oyi intelligence", lead.summary ? `<div class="rel-summary">${escapeHtml(lead.summary)}</div><div class="rel-faint">Summary recorded on the lead. Detailed qualification evidence is in the full record.</div>` : `<div class="rel-faint">No Oyi summary has been recorded for this relationship.</div>`));
   const integ = data.integrations;
-  pane.appendChild(section("Channel connections", `<div class="rel-fact"><span>WhatsApp</span><b>${integ.whatsapp.connected ? "Connected" : "Not connected"}</b></div><div class="rel-fact"><span>Email</span><b>Inbound sync not connected</b></div><div class="rel-fact"><span>LinkedIn</span><b>Messaging not connected</b></div>`, false));
+  pane.appendChild(section("Channel connections", `<div class="rel-fact"><span>WhatsApp</span><b>${integ.whatsapp.connected ? "Connected" : "Not connected"}</b></div><div class="rel-fact"><span>Email inbound</span><b>${escapeHtml(integ.email.inbound_sync.replace(/_/g, " "))}</b></div><div class="rel-fact"><span>Email outbound</span><b>${escapeHtml(integ.email.outbound.replace(/_/g, " "))}</b></div><div class="rel-faint">${escapeHtml(integ.email.note)}</div><div class="rel-fact"><span>LinkedIn</span><b>Messaging not connected</b></div>`, false));
   const actions = el(`<div class="rel-actions"></div>`);
   if (hasPermission("crm.manage")) {
     const note = el(`<button type="button" class="btn btn-sm">Add note</button>`);
@@ -19461,6 +19609,7 @@ async function renderRelationshipWorkspace(body, { mode, leadId, scope, opportun
     startLead = (requested && probe.relationships.some((r) => r.lead_id === requested) ? requested : probe.relationships[0].lead_id);
   }
   relState.leadId = startLead;
+  relState.channel = "";
   body.innerHTML = "";
   const page = el(`
     <div class="rel-page messages-page${explicit ? " rel-thread-open" : ""}">
@@ -19567,7 +19716,7 @@ async function relChooseDefaultLead(inbox, token) {
     threadPane.appendChild(empty);
     return;
   }
-  relState.leadId = chosen; relState.opportunityId = "";
+  relState.leadId = chosen; relState.opportunityId = ""; relState.channel = "";
   // The URL always names the selected lead (replace, not push: #/crm/leads stays one history entry).
   try { history.replaceState(null, "", `#/crm/leads/${chosen}`); state.segments = currentSegmentsFromHash(); } catch { /* non-browser */ }
   relMarkActive(false);
@@ -19583,7 +19732,7 @@ async function relSelectFromRoute(leadId, token) {
     return;
   }
   if (leadId === relState.leadId && relState.data && relState.data.lead.id === leadId && !relState.opportunityId) { relMarkActive(true); return; }
-  relState.leadId = leadId; relState.opportunityId = "";
+  relState.leadId = leadId; relState.opportunityId = ""; relState.channel = "";
   relMarkActive(true);
   await relLoadThread(true);
 }
