@@ -30,7 +30,7 @@ function clean(value) {
 function classifySource(value) {
   const raw = clean(value).toLowerCase();
   if (!raw) return { kind: "unknown", label: "Unknown", raw: "" };
-  if (raw.startsWith("ochiga_website") || raw === "website") return { kind: "ochiga_website", label: "Ochiga Website", raw };
+  if (raw.startsWith("ochiga_website") || raw === "website" || raw.startsWith("ochiga.com.ng") || raw.startsWith("getoyi.com")) return { kind: "ochiga_website", label: "Ochiga Website", raw };
   if (raw === "website_widget" || raw === "widget" || raw === "website_chat") return { kind: "website_widget", label: raw === "website_chat" ? "Website Chat" : "Website Assistant", raw };
   if (raw === "oyi_command_center") return { kind: "oyi", label: "Oyi Command Center", raw };
   if (raw.startsWith("oyi_website") || raw.startsWith("oyi:")) return { kind: "oyi_website", label: "Oyi Website", raw };
@@ -42,14 +42,21 @@ function classifySource(value) {
 
 function leadSourceInfo(lead) {
   const original = classifySource(lead.source);
-  const channelRaw = clean(lead.primary_channel || lead.source_channel);
-  const delivery = channelRaw ? classifySource(channelRaw) : lead.whatsapp_phone ? classifySource("whatsapp") : { kind: "unknown", label: "Unknown", raw: "" };
+  const candidate = clean(lead.primary_channel || lead.source_channel).toLowerCase();
+  const channelRaw = ["whatsapp", "email", "facebook", "instagram"].includes(candidate) ? candidate :
+    lead.email ? "email" : lead.whatsapp_phone ? "whatsapp" : "";
+  const delivery = channelRaw ? classifySource(channelRaw) : { kind: "unknown", label: "Unknown", raw: "" };
   return { original_source: original, delivery_channel: delivery, source_form: clean(lead.source_form || lead.inquiry_type) || null };
 }
 
 function inboxChannel(lead) {
-  return String(lead.idempotency_key || "").startsWith("meta-social:sender:") && ["facebook", "instagram"].includes(lead.source_channel)
-    ? lead.source_channel : "whatsapp";
+  if (String(lead.idempotency_key || "").startsWith("meta-social:sender:") && ["facebook", "instagram"].includes(lead.source_channel)) return lead.source_channel;
+  const preferred = clean(lead.primary_channel).toLowerCase();
+  if (preferred === "email" && lead.email) return "email";
+  if (preferred === "whatsapp" && lead.whatsapp_phone) return "whatsapp";
+  if (lead.email) return "email";
+  if (lead.whatsapp_phone) return "whatsapp";
+  return "whatsapp";
 }
 
 function ts(value) {
@@ -157,6 +164,7 @@ function buildThread({ lead, conversations = [], timeline = [], activities = [],
       sender_type: inbound ? "customer" : staffReply ? "staff" : "oyi",
       origin: inbound ? "customer" : staffReply ? "human" : "ai",
       text: clean(row.content),
+      subject: clean(row.channel) === "email" ? clean(row.email_subject) : "",
       occurred_at: row.created_at,
       delivery,
       provider_message_id: providerId || null,
@@ -178,17 +186,26 @@ function buildThread({ lead, conversations = [], timeline = [], activities = [],
     : { state: send.status === "provider_accepted" ? "unverified" : SEND_DELIVERY[send.status] || "unverified", verified: false };
   for (const send of manualSends) {
     const social = send.channel === "facebook" || send.channel === "instagram";
+    const email = send.channel === "email";
     const twin = byKey.get(`corr:${send.id}`);
     if (twin) {
       twin.merged_from.push({ table: "whatsapp_manual_sends", id: send.id });
       twin.manual_send = { id: send.id, status: send.status, resolved_by: send.resolved_by || null };
+      if (email) twin.subject = clean(send.subject);
       if (social) twin.delivery = socialDelivery(send);
+      if (email) {
+        const emailState = send.delivery_status || (send.status === "provider_accepted" ? "sent" : send.status === "outcome_unknown" ? "unknown" : send.status);
+        twin.delivery = { state: emailState, verified: ["delivered", "bounced", "complained"].includes(emailState) };
+      }
       continue;
     }
-    const providerId = social ? "" : clean(send.provider_message_id);
+    const providerId = social ? "" : email ? clean(send.rfc_message_id) : clean(send.provider_message_id);
     let delivery;
     if (social) {
       delivery = socialDelivery(send);
+    } else if (email) {
+      const emailState = send.delivery_status || (send.status === "provider_accepted" ? "sent" : send.status === "outcome_unknown" ? "unknown" : send.status);
+      delivery = { state: emailState, verified: ["delivered", "bounced", "complained"].includes(emailState) };
     } else if (send.status === "provider_accepted") {
       const state = deliveryFromStatuses(statusByMessage.get(providerId));
       delivery = state ? { state, verified: true } : { state: "unverified", verified: false };
@@ -200,10 +217,11 @@ function buildThread({ lead, conversations = [], timeline = [], activities = [],
       kind: "message",
       direction: "outbound",
       channel: clean(send.channel) || "whatsapp",
-      sender: social && send.actor_email === "oyi_social_autonomy" ? "Oyi" : clean(send.actor_email),
-      sender_type: social && send.actor_email === "oyi_social_autonomy" ? "oyi" : "staff",
-      origin: social && send.actor_email === "oyi_social_autonomy" ? "ai" : "human",
+      sender: (social && send.actor_email === "oyi_social_autonomy") || (email && send.actor_email === "oyi_email_autonomy") ? "Oyi" : clean(send.actor_email),
+      sender_type: (social && send.actor_email === "oyi_social_autonomy") || (email && send.actor_email === "oyi_email_autonomy") ? "oyi" : "staff",
+      origin: (social && send.actor_email === "oyi_social_autonomy") || (email && send.actor_email === "oyi_email_autonomy") ? "ai" : "human",
       text: clean(send.body),
+      subject: email ? clean(send.subject) : "",
       occurred_at: send.created_at,
       delivery,
       provider_message_id: providerId || null,
@@ -223,6 +241,15 @@ function buildThread({ lead, conversations = [], timeline = [], activities = [],
   const skippedActivityIds = new Set();
   const legacyMatches = visibility.matchLegacyActivities(inboundEvents, activities);
   for (const ev of inboundEvents) {
+    if (ev.channel === "email") {
+      const messageId = clean(ev.payload?.message_id);
+      const existingEmail = messageId ? byKey.get(`provider:${messageId}`) : null;
+      if (existingEmail && existingEmail.channel === "email") {
+        existingEmail.subject = clean(ev.payload?.subject);
+        existingEmail.merged_from.push({ table: "inbound_events", id: ev.id });
+      }
+      continue;
+    }
     const providerId = clean(ev.external_event_id);
     const existing = providerId ? byKey.get(`provider:${providerId}`) : null;
     if (existing && existing.kind === "message" && existing.direction === "inbound") {

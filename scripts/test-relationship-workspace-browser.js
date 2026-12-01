@@ -226,7 +226,7 @@ async function main() {
     const txt = await evalJs(`document.querySelector('#relThreadPane').textContent`);
     assert.ok(txt.includes("Outcome unknown") && txt.includes("Do not resend"), "unknown outcome indicator");
     assert.ok(txt.includes("Sending — not yet confirmed"), "pending indicator");
-    assert.ok(txt.includes("Not sent — WhatsApp refused it"), "rejected indicator");
+    assert.ok(txt.includes("Not sent — provider refused it"), "rejected indicator");
     assert.equal(await evalJs(`[...document.querySelectorAll('.messages-bubble')].filter((b) => b.textContent.includes('sending the brochure now')).length`), 1, "the accepted reply appears exactly once");
     assert.equal(await evalJs(`document.querySelectorAll('.rel-resolve').length`), 2, "only unresolved sends offer resolution (pending + unknown)");
     await shot("workspace-unknown-outcome-desktop.png");

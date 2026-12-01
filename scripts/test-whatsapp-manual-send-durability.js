@@ -47,7 +47,7 @@ async function main() {
   const thread = async (base, cookie, leadId) => { const r = await fetch(`${base}/api/lead-agents/admin/crm/relationships/${leadId}`, { headers: { cookie } }); assert.equal(r.status, 200); return r.json(); };
   const outbound = (t) => t.thread.entries.filter((e) => e.direction === "outbound" && e.kind === "message");
   const newLead = async (suffix) => {
-    const lead = await store.createLead({ name: `Durable ${suffix}`, source: "whatsapp", whatsapp_phone: `23480000${suffix}`, status: "new" });
+    const lead = await store.createLead({ name: `Durable ${suffix}`, source: "whatsapp", whatsapp_phone: `23480000${suffix}`, whatsapp_phone_status: "confirmed", status: "new" });
     await store.upsertLeadChannelState(lead.id, "whatsapp", { human_status: "human_active", human_owner: "super@ochiga.local", ai_paused: true });
     return lead;
   };
@@ -182,7 +182,7 @@ async function main() {
     console.log("DB. Durable state unavailable => no send — PASS");
 
     // N/Q + forged actor. Takeover, permissions, authentication
-    const lead6 = await store.createLead({ name: "No takeover", source: "whatsapp", whatsapp_phone: "2348000000006", status: "new" });
+    const lead6 = await store.createLead({ name: "No takeover", source: "whatsapp", whatsapp_phone: "2348000000006", whatsapp_phone_status: "confirmed", status: "new" });
     const noTakeover = await reply(baseA, sup, lead6.id, { body: "x", client_request_id: "req-nt" }); assert.equal(noTakeover.status, 409); assert.equal(noTakeover.body.error, "takeover_required");
     assert.equal((await store.listManualSendsForLead(lead6.id)).length, 0, "no takeover => not even an intent is recorded"); 
     await store.upsertLeadChannelState(lead6.id, "whatsapp", { human_status: "human_active", ai_paused: true });

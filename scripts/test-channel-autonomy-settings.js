@@ -27,6 +27,8 @@ async function main() {
       metaSocialGraphVersion: "v26.0", metaSocialInboundEnabled: true, metaSocialInboundChannels: ["facebook", "instagram"],
       metaSocialOutboundEnabled: true, metaSocialOutboundChannels: ["facebook", "instagram"],
       metaSocialAiChannels: ["facebook", "instagram"], metaSocialOperatorIds: [],
+      officeEmailCrmEnabled: true, officeEmailProvider: "resend", officeEmailFrom: "Office <office@example.test>",
+      officeEmailInboundAddresses: ["reply@example.test"], resendApiKey: "fixture-only", resendWebhookSigningSecret: "whsec_Zml4dHVyZS1vbmx5",
       officeBackendBaseUrl: `http://127.0.0.1:${backend.address().port}`, officeBackendApiKey: KEY };
     const start = async (serverConfig = config) => {
       const limiter = () => new MemoryRateLimiter({ windowMs: 60_000, maxRequests: 100 });
@@ -49,7 +51,7 @@ async function main() {
       method: "PUT", headers: { "content-type": "application/json", cookie }, body: JSON.stringify({ channel, enabled }),
     });
 
-    assert.deepEqual(Object.keys(CHANNELS), ["whatsapp", "facebook", "instagram"]);
+    assert.deepEqual(Object.keys(CHANNELS), ["whatsapp", "facebook", "instagram", "email"]);
     const defaults = await (await get(adminCookie)).json();
     for (const channel of Object.keys(CHANNELS)) {
       assert.equal(defaults.channels[channel].enabled, false, `${channel} defaults OFF`);
@@ -57,6 +59,8 @@ async function main() {
     }
     assert.equal(defaults.channels.facebook.inbound_enabled, true, "AI setting does not disable inbound");
     assert.equal(defaults.channels.instagram.manual_staff_handling, true, "AI setting does not disable staff replies");
+    assert.equal(defaults.channels.email.enabled, false, "email autonomy defaults OFF independently");
+    assert.equal(defaults.channels.email.inbound_enabled, true, "configured email connectivity is separate from autonomy");
     assert.equal((await get(null)).status, 401, "read requires an authenticated session");
     assert.equal((await put(viewerCookie, "facebook", true)).status, 403, "write requires integration management permission");
 
@@ -67,6 +71,15 @@ async function main() {
     assert.equal(current.facebook.enabled, true);
     assert.equal(current.instagram.enabled, false, "Facebook enablement does not enable Instagram");
     assert.equal(current.whatsapp.enabled, false, "social setting does not modify WhatsApp");
+
+    saved = await put(adminCookie, "email", true);
+    assert.equal(saved.status, 200);
+    current = (await (await get(adminCookie)).json()).channels;
+    assert.equal(current.email.enabled, true);
+    assert.equal(current.facebook.enabled, true);
+    assert.equal(current.instagram.enabled, false);
+    assert.equal(current.whatsapp.enabled, false);
+    assert.equal((await put(adminCookie, "email", false)).status, 200);
 
     saved = await put(adminCookie, "instagram", true);
     assert.equal(saved.status, 200);
@@ -154,7 +167,7 @@ async function main() {
       assert.equal(unreadable.channels[channel].state, "unknown_fail_closed");
     }
     store.getRuntimeSetting = originalRead;
-    console.log(JSON.stringify({ status: "PASS", suite: "channel-autonomy-settings", channels: 3 }));
+    console.log(JSON.stringify({ status: "PASS", suite: "channel-autonomy-settings", channels: 4 }));
   } finally {
     for (const server of servers) await new Promise((resolve) => { server.closeAllConnections?.(); server.close(resolve); });
     await rm(tempDir, { recursive: true, force: true });
