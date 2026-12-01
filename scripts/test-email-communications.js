@@ -89,9 +89,17 @@ async function main() {
       sends += 1;
       const request = JSON.parse(options.body);
       assert.equal(request.to[0], "ada@example.test");
+      assert.equal(request.from, CONFIG.officeEmailFrom);
+      assert.equal(request.reply_to, "reply@example.test");
+      assert.deepEqual(request.headers, {
+        "In-Reply-To": "<customer-1@example.test>",
+        References: "<root@example.test> <customer-1@example.test>",
+      });
       return { ok: true, json: async () => ({ id: "resend-email-1", message_id: "<office-1@example.test>" }) };
     };
-    const manual = await deliverEmailReply({ config: CONFIG, store, lead, actorEmail: owner, clientRequestId: "manual-request-0001", subject: "Re: Enquiry", text: "Thanks for your enquiry." });
+    const manual = await deliverEmailReply({ config: CONFIG, store, lead, actorEmail: owner,
+      clientRequestId: "manual-request-0001", subject: "Re: Enquiry", text: "Thanks for your enquiry.",
+      headers: { "In-Reply-To": "<customer-1@example.test>", References: "<root@example.test>" } });
     assert.equal(manual.httpStatus, 200);
     assert.equal(manual.body.state, "provider_accepted");
     assert.equal(sends, 1);
@@ -120,6 +128,7 @@ async function main() {
     const webhook = await invokeWebhook(CONFIG, receivedRaw, signed(receivedRaw, "evt-inbound-1"), store);
     assert.equal(webhook.status, 200);
     assert.equal(webhook.json.ok, true);
+    assert.equal(webhook.json.lead_id, lead.id);
     assert.equal((await store.getLead(lead.id)).email_opted_out, true);
     const duplicateWebhook = await invokeWebhook(CONFIG, receivedRaw, signed(receivedRaw, "evt-inbound-1"), store);
     assert.equal(duplicateWebhook.json.duplicate, true);

@@ -44,6 +44,7 @@ async function sendCustomerEmail(config, message) {
   const payload = await resendRequest(config, "/emails", { method: "POST", headers: {
     "content-type": "application/json", ...(message.idempotencyKey ? { "idempotency-key": message.idempotencyKey } : {}),
   }, body: JSON.stringify({ from: config.officeEmailFrom, to: [message.to], subject: message.subject, text: message.text, html: message.html,
+    ...(message.replyTo ? { reply_to: message.replyTo } : {}),
     ...(message.headers && Object.keys(message.headers).length ? { headers: message.headers } : {}) }) });
   return { id: String(payload?.id || ""), message_id: String(payload?.message_id || "") };
 }

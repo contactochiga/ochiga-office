@@ -39,7 +39,8 @@ async function deliverEmailReply({ config, store, lead, actorEmail, clientReques
   let result;
   try {
     result = await sendResendEmail(config, { to: recipient, subject: cleanSubject, text,
-      headers: emailThreadHeaders(headers), idempotencyKey: `office-email-${attempt.id}` });
+      headers: emailThreadHeaders({ inReplyTo: headers["In-Reply-To"], references: [headers.References] }),
+      idempotencyKey: `office-email-${attempt.id}` });
   } catch (error) {
     // Once HTTP dispatch has begun, a timeout or server failure is uncertain.
     // Never retry this send automatically, even if the provider may support idempotency.

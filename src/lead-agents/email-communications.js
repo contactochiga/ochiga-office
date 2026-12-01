@@ -117,8 +117,13 @@ function selectContactChannel(lead, methods, preferred = lead?.primary_channel) 
 function emailCommunicationsConfigured(config) {
   return Boolean(config?.officeEmailCrmEnabled && config?.officeEmailProvider === "resend" &&
     config?.resendApiKey && normalizeAddress(config?.officeEmailFrom) &&
-    Array.isArray(config?.officeEmailInboundAddresses) && config.officeEmailInboundAddresses.some(normalizeAddress) &&
+    crmReplyAddress(config) &&
     config?.resendWebhookSigningSecret);
+}
+
+function crmReplyAddress(config) {
+  const addresses = config?.officeEmailInboundAddresses;
+  return Array.isArray(addresses) ? addresses.map(normalizeAddress).find(Boolean) : undefined;
 }
 
 function verifiedEmailHistory(rows, { currentMessageId, currentText, currentAt } = {}) {
@@ -163,13 +168,14 @@ async function fetchReceivedEmail(config, emailId) {
 
 async function sendResendEmail(config, message) {
   const recipient = normalizeAddress(message.to);
+  const replyTo = crmReplyAddress(config);
   const subject = String(message.subject || "").trim();
   const text = String(message.text || "");
-  if (!recipient || !subject || subject.length > 998 || /[\r\n\0]/.test(subject) || !text.trim() || text.length > 100_000) {
+  if (!recipient || !replyTo || !subject || subject.length > 998 || /[\r\n\0]/.test(subject) || !text.trim() || text.length > 100_000) {
     throw new Error("invalid_email_message");
   }
   return sendCustomerEmail(config, { to: recipient, subject, text, html: `<div style="white-space:pre-wrap">${escapeHtml(text)}</div>`,
-    headers: message.headers, idempotencyKey: String(message.idempotencyKey || "") });
+    replyTo, headers: message.headers, idempotencyKey: String(message.idempotencyKey || "") });
 }
 
 module.exports = { normalizeAddress, normalizeNigerianPhoneToE164, verifyResendWebhook, normalizeReceivedEmail, isEmailOptOut,
