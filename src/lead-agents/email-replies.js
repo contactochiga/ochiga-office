@@ -18,7 +18,7 @@ async function deliverEmailReply({ config, store, lead, actorEmail, clientReques
   }
   const bodyHash = sha256(`${recipient}\n${cleanSubject}\n${text}`);
   let claim;
-  try { claim = await store.claimEmailSend({ lead_id: lead.id, channel: "email", actor_email: actor, client_request_id: requestId, recipient, subject: cleanSubject, body: text, body_hash: bodyHash, inbound_message_id: inboundMessageId }); }
+  try { claim = await store.claimEmailSend({ lead_id: lead.id, actor_email: actor, client_request_id: requestId, recipient, subject: cleanSubject, body: text, body_hash: bodyHash, inbound_message_id: inboundMessageId }); }
   catch {
     await audit("communication.email.manual_reply", "failure", { reason: "email_send_state_unavailable" }).catch(() => null);
     return { httpStatus: 503, body: { ok: false, error: "email_send_state_unavailable" } };

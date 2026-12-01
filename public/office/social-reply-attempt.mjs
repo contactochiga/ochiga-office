@@ -3,13 +3,15 @@ export function socialReplyAttempts({ storage, locks, digest, createId }) {
   const read = (key) => JSON.parse(storage.getItem(key) || "null");
   return {
     read,
-    async prepare(key, text, expectedId) {
+    async prepare(key, text, expectedId, { allowEditedRetry = false } = {}) {
       return locks.request(key, async () => {
         const previous = read(key);
         if (expectedId && previous?.id !== expectedId) throw new Error("The previous attempt changed. Refresh the thread before sending.");
         const hash = await digest(text);
         if (previous) {
-          if (previous.hash !== hash) throw new Error("Retry with the original reply text. The previous attempt has not been resolved.");
+          if (previous.hash !== hash && !(expectedId && allowEditedRetry)) {
+            throw new Error("Retry with the original reply text. The previous attempt has not been resolved.");
+          }
           return previous.id;
         }
         const id = createId();

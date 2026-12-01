@@ -19311,7 +19311,7 @@ function relRenderEmailComposer(data, wrap) {
       check.disabled = true;
       try {
         const outcome = await recover(previous.id);
-        toast(outcome === "unrecorded" ? "No send record found. Confirm the same message was not sent before retrying." : `Previous email: ${String(outcome).replace(/_/g, " ")}.`);
+        toast(outcome === "unrecorded" ? "Office found no send record. You can edit the reply and click Send email to retry the same attempt." : `Previous email: ${String(outcome).replace(/_/g, " ")}.`);
         await relLoadThread(false);
       } catch { toast("Could not verify the previous email. Do not submit a replacement.", "error"); check.disabled = false; }
     });
@@ -19336,7 +19336,9 @@ function relRenderEmailComposer(data, wrap) {
         await relLoadThread(false);
         return;
       }
-      requestId = await attempts.prepare(attemptKey, `${title}\n${body}`, pending?.id);
+      // Keep the original request ID. If a delayed request races this retry,
+      // only the first request to claim the ID can reach the provider.
+      requestId = await attempts.prepare(attemptKey, `${title}\n${body}`, pending?.id, { allowEditedRetry: Boolean(pending) });
       const result = await api(replyPath, { method: "POST", body: { subject: title, body, client_request_id: requestId } });
       await attempts.settle(attemptKey, requestId, result?.state);
       requestId = newRelRequestId();
@@ -19345,7 +19347,9 @@ function relRenderEmailComposer(data, wrap) {
       await relLoadThread(false);
     } catch (err) {
       const settled = await attempts.settle(attemptKey, requestId, err.data?.state).catch(() => false);
-      toast(err.data?.error || err.message || "Email reply not verified. Check the previous attempt before retrying.", "error");
+      const alreadyClaimed = ["request_id_reused", "duplicate_request", "unresolved_send"].includes(err.data?.error);
+      toast(alreadyClaimed ? "Office has a send attempt on record. Check the previous email before sending another." :
+        err.data?.error || err.message || "Email reply not verified. Check the previous attempt before retrying.", "error");
       if (settled) { text.value = ""; await relLoadThread(false); return; }
       button.disabled = false; text.disabled = false; subject.disabled = false;
     }
