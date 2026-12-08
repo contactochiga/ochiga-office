@@ -44,7 +44,9 @@ function leadAttentionReason(lead) {
 }
 
 async function buildLeadsSnapshot(store) {
-  const leads = Array.isArray(await store.listLeads()) ? await store.listLeads() : [];
+  const records = await store.listLeads();
+  if (!Array.isArray(records)) throw new Error("Lead evidence unavailable");
+  const leads = records;
   const open = leads.filter((lead) => !OPEN_LEAD_STATUS_EXCLUDE.test(text(lead.status)));
   const needingAttention = [];
   for (const lead of open) {
@@ -126,15 +128,12 @@ async function buildReportsSnapshot(store) {
   };
 }
 
-// Development Management has no percent/units-sold fields — only a free-
-// text status plus a stage stepper (status_stages/status_active_index).
-// percent_complete is honestly derived from that stepper position rather
-// than fabricated; units_sold/units_total stay null since no such data
-// exists in this store (Part 7/10: derive honestly or leave unsupported).
+// Administrative stage progression is not measured construction completion.
 function percentFromStageStepper(project) {
   const stages = Array.isArray(project.status_stages) ? project.status_stages : [];
+  if (project.status_active_index == null || project.status_active_index === "") return null;
   const index = Number(project.status_active_index);
-  if (stages.length < 2 || !Number.isFinite(index)) return null;
+  if (stages.length < 2 || !Number.isInteger(index) || index < 0 || index >= stages.length) return null;
   return Math.round((index / (stages.length - 1)) * 100);
 }
 
@@ -145,7 +144,9 @@ async function buildDevelopmentSnapshot(store) {
       id: text(project.id),
       name: text(project.name),
       status: text(project.status) || text((project.status_stages || [])[project.status_active_index]) || "unknown",
-      percent_complete: percentFromStageStepper(project),
+      percent_complete: null,
+      administrative_stage_progress_percent: percentFromStageStepper(project),
+      progress_basis: "administrative_stage_stepper_only",
       units_sold: null,
       units_total: null,
     })),

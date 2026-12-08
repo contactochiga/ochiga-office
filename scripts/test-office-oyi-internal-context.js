@@ -64,7 +64,31 @@ function startFakeOchigaBackend() {
   return { server, getLastRequest: () => lastRequest };
 }
 
+async function evidenceIntegrityRegression() {
+  const { buildOyiCoreOfficeInternalRequest } = require("../src/lead-agents/oyi-core-gateway");
+  let leadCalls = 0;
+  const store = {
+    async listLeads() { leadCalls++; return null; },
+    async listDevelopmentProjects() {
+      return [
+        { id: "p1", name: "Stage-only project", status_stages: ["A","B","C","D","E"], status_active_index: 3 },
+        { id: "p2", name: "Missing index", status_stages: ["A","B"], status_active_index: null },
+        { id: "p3", name: "Invalid index", status_stages: ["A","B"], status_active_index: 9 },
+      ];
+    },
+  };
+  const request = await buildOyiCoreOfficeInternalRequest({authContext:{role:"super_admin"},store,message:"development progress"});
+  assert.equal(leadCalls,1);
+  assert.equal(request.operational_snapshot.leads,null);
+  const projects = request.operational_snapshot.development.projects;
+  assert.equal(projects[0].percent_complete,null);
+  assert.equal(projects[0].administrative_stage_progress_percent,75);
+  assert.equal(projects[0].progress_basis,"administrative_stage_stepper_only");
+  assert.equal(projects[1].administrative_stage_progress_percent,null);
+  assert.equal(projects[2].administrative_stage_progress_percent,null);
+}
 async function main() {
+  await evidenceIntegrityRegression();
   const { server: fakeBackend, getLastRequest } = startFakeOchigaBackend();
   const backendPort = await listen(fakeBackend);
 
